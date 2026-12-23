@@ -1,0 +1,14 @@
+**
+!server/
+!server/**
+!starter/
+!starter/**
+!wheels/
+!wheels/valun_core-1.2.1-*.whl
+**/__pycache__/
+**/*.pyc
+**/*.db*
+**/*.key
+**/*.p12
+**/*.pfx
+**/.env*

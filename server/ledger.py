@@ -1,0 +1,572 @@
+"""Voucher authorization and atomic, integer-only tab clearing."""
+
+import hashlib
+import inspect
+import re
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from . import DEFAULT_SEQ_MAX, DEFAULT_TAB_CAP_MICRO, ENDPOINT_PRICES
+from ._valun_loader import KeyPair, blake2b256, schnorr_sign, schnorr_verify_ct
+from .errors import SubcentError
+from .jcs_strict import (
+    MAX_INT, compute_action_ref, compute_schema_sha256, enforce_schema_latch,
+    is_digest, require_int, strict_jcs_bytes, strict_json_loads,
+)
+from .receipts import (
+    CALL_RECEIPT_SCHEMA, PROTOCOLS, RAILS, TAB_SETTLEMENT_SCHEMA, VERIFY_BASE,
+    build_receipt, fee_metrics,
+)
+
+_MASK = (1 << 64) - 1
+VOUCHER_SCHEMA = "valun-subcent-voucher/1"
+META_VOUCHER_SCHEMA = "valun-meta-voucher/1"
+_REQUIRED = {
+    "schema", "tab_id", "seq", "seq_max", "endpoint", "tool_name", "amount_micro",
+    "unit", "rail", "network", "expected_schema_sha256", "issued_at", "signature_hex",
+}
+_OPTIONAL = {"tab_cap_micro", "action_ref"}
+
+
+def advance_seen_mask(
+    hwm_seq: int, seen_mask_u64: int, seq: int, *, seq_max: int = DEFAULT_SEQ_MAX
+) -> tuple[int, int]:
+    if (any(type(x) is not int for x in (hwm_seq, seen_mask_u64, seq, seq_max))
+            or not 0 <= hwm_seq <= seq_max or not 0 <= seen_mask_u64 <= _MASK
+            or not 1 <= seq <= seq_max):
+        raise SubcentError("E_SEQ_OUT_OF_RANGE", "Sequence or window out of range")
+    if seq > hwm_seq:
+        offset = seq - hwm_seq
+        return seq, 1 if offset >= 64 else ((seen_mask_u64 << offset) & _MASK) | 1
+    age = hwm_seq - seq
+    if age >= 64:
+        raise SubcentError("E_SEQ_TOO_OLD", "Sequence precedes replay window")
+    if seen_mask_u64 & (1 << age):
+        raise SubcentError("E_SEQ_REPLAY", "Sequence already used")
+    return hwm_seq, seen_mask_u64 | (1 << age)
+
+
+def _voucher_check(condition, message="Invalid voucher fields"):
+    if not condition:
+        raise SubcentError("E_VOUCHER_INVALID", message)
+
+
+def _key_field(schema):
+    _voucher_check(schema in (VOUCHER_SCHEMA, META_VOUCHER_SCHEMA))
+    return "daemon_pubkey_hex" if schema == META_VOUCHER_SCHEMA else "payer_pubkey_hex"
+
+
+def _matches(value, pattern):
+    return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def _validate_voucher_fields(v):
+    key = _key_field(v.get("schema"))
+    required = _REQUIRED | {key}
+    _voucher_check(required <= v.keys() <= required | _OPTIONAL)
+    _voucher_check(_matches(v["tab_id"], r"[ -~]{1,128}"))
+    _voucher_check(_matches(v["endpoint"], r"/[A-Za-z0-9_./-]{1,255}"))
+    _voucher_check(_matches(v["tool_name"], r"[A-Za-z0-9_.-]{1,128}"))
+    _voucher_check(v["unit"] == "USD_MICRO" and v["rail"] in RAILS)
+    _voucher_check(_matches(v["network"], r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}"))
+    network = v["network"].lower()
+    if ("mainnet" in network or re.fullmatch("eip155:0*1", network)
+            or network == "bip122:000000000019d6689c085ae165831e93"):
+        raise SubcentError("E_MAINNET_BLOCKED", "Network is disabled")
+    if type(v["seq_max"]) is not int or not 1 <= v["seq_max"] <= 1_000_000:
+        raise SubcentError("E_SEQ_OUT_OF_RANGE", "Invalid sequence ceiling")
+    advance_seen_mask(0, 0, v["seq"], seq_max=v["seq_max"])
+    for name in ("amount_micro", "issued_at", "tab_cap_micro"):
+        if name in v:
+            _voucher_check(type(v[name]) is int and (0 if name == "issued_at" else 1) <= v[name] <= MAX_INT)
+    _voucher_check(is_digest(v["expected_schema_sha256"]))
+    _voucher_check("action_ref" not in v or is_digest(v["action_ref"]))
+    _voucher_check(_matches(v[key], r"0[23][0-9a-f]{64}"))
+    return key
+
+
+def _voucher_digest(v):
+    unsigned = {k: value for k, value in v.items() if k != "signature_hex"}
+    data = strict_jcs_bytes(unsigned, utf16_keys=v["schema"] == VOUCHER_SCHEMA)
+    return blake2b256(v["schema"].encode("ascii") + b"\x00" + data)
+
+
+def sign_voucher(payer_kp: KeyPair, fields: Mapping[str, Any]) -> dict:
+    _voucher_check(isinstance(fields, Mapping) and "signature_hex" not in fields)
+    v = {"schema": VOUCHER_SCHEMA, "seq_max": DEFAULT_SEQ_MAX, "unit": "USD_MICRO", **fields}
+    key = _key_field(v["schema"])
+    _voucher_check(v.setdefault(key, payer_kp.pubkey.hex()) == payer_kp.pubkey.hex())
+    _validate_voucher_fields({**v, "signature_hex": None})
+    v["signature_hex"] = schnorr_sign(_voucher_digest(v), payer_kp.secret_bytes, payer_kp.pubkey).hex()
+    return v
+
+
+def verify_voucher(
+    voucher: Mapping[str, Any], *, expected_endpoint: str, expected_tool_name: str,
+    expected_amount_micro: int, expected_schema_sha256: str,
+) -> dict:
+    _voucher_check(isinstance(voucher, Mapping))
+    v = dict(voucher)
+    key = _validate_voucher_fields(v)
+    _voucher_check(v["endpoint"] == expected_endpoint and v["tool_name"] == expected_tool_name)
+    _voucher_check(type(expected_amount_micro) is int and v["amount_micro"] == expected_amount_micro)
+    signature = v["signature_hex"]
+    if not _matches(signature, r"[0-9a-f]{130}") or not schnorr_verify_ct(
+        bytes.fromhex(signature), _voucher_digest(v), bytes.fromhex(v[key])
+    ):
+        raise SubcentError("E_VOUCHER_SIGNATURE", "Invalid voucher signature")
+    if v["expected_schema_sha256"] != expected_schema_sha256:
+        raise SubcentError("E_SCHEMA_DRIFT", "Voucher does not match the current delivery schema")
+    return v
+
+
+_TABLES = (
+    """CREATE TABLE IF NOT EXISTS server_meta(
+        id INTEGER PRIMARY KEY CHECK(id=1), server_pubkey_hex TEXT NOT NULL,
+        created_at INTEGER NOT NULL, signing_secret BLOB
+    )""",
+    """CREATE TABLE IF NOT EXISTS tabs(
+        tab_id TEXT PRIMARY KEY, payer_pubkey_hex TEXT NOT NULL, rail TEXT NOT NULL,
+        network TEXT NOT NULL, seq_max INTEGER NOT NULL, tab_cap_micro INTEGER NOT NULL,
+        hwm_seq INTEGER NOT NULL, seen_mask_hex TEXT NOT NULL CHECK(length(seen_mask_hex)=16),
+        calls_count INTEGER NOT NULL, total_micro INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('OPEN','SETTLED')), created_at INTEGER NOT NULL,
+        settled_at INTEGER, settlement_receipt_json TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS calls(
+        tab_id TEXT NOT NULL REFERENCES tabs(tab_id), seq INTEGER NOT NULL,
+        endpoint TEXT NOT NULL, tool_name TEXT NOT NULL, protocol TEXT NOT NULL,
+        rail TEXT NOT NULL, amount_micro INTEGER NOT NULL, action_ref TEXT NOT NULL,
+        input_sha256 TEXT NOT NULL, output_sha256 TEXT NOT NULL, schema_sha256 TEXT NOT NULL,
+        receipt_fragment TEXT NOT NULL, response_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+        PRIMARY KEY(tab_id, seq)
+    )""",
+    """CREATE TABLE IF NOT EXISTS idempotency(
+        tab_id TEXT NOT NULL, action_ref TEXT NOT NULL, prior_seq INTEGER NOT NULL,
+        endpoint TEXT NOT NULL, amount_micro INTEGER NOT NULL, receipt_fragment TEXT NOT NULL,
+        response_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(tab_id, action_ref),
+        FOREIGN KEY(tab_id, prior_seq) REFERENCES calls(tab_id, seq)
+    )""",
+    """CREATE TABLE IF NOT EXISTS counters(
+        name TEXT PRIMARY KEY, value INTEGER NOT NULL CHECK(typeof(value)='integer' AND value>=0)
+    )""",
+    """CREATE TABLE IF NOT EXISTS latest_receipt(
+        id INTEGER PRIMARY KEY CHECK(id=1), kind TEXT NOT NULL, proof_fragment TEXT NOT NULL,
+        bundle_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+    )""",
+)
+
+
+def _now(now_sec=None):
+    if now_sec is None:
+        return time.time_ns() // 1_000_000_000
+    return require_int(now_sec, name="now_sec", allow_zero=True)
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _tab_hash(tab_id):
+    return _sha(b"valun-subcent/tab/1\x00" + tab_id.encode("ascii"))
+
+
+def _json(value):
+    return strict_jcs_bytes(value).decode("utf-8")
+
+
+def _load_stored(text):
+    return strict_json_loads(text, max_bytes=len(text.encode("utf-8")))
+
+
+def _bump(db, name, amount=1):
+    db.execute(
+        """INSERT INTO counters(name,value) VALUES(?,?)
+           ON CONFLICT(name) DO UPDATE SET value=value+excluded.value""", (name, amount)
+    )
+
+
+def _save_latest(db, kind, receipt, now):
+    db.execute(
+        "INSERT OR REPLACE INTO latest_receipt VALUES(1,?,?,?,?)",
+        (kind, receipt["proof_fragment"], _json(receipt["bundle"]), now),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Call:
+    voucher: Mapping
+    protocol: str
+    args_json: bytes
+    schema_json: bytes
+    action_ref: str
+    now_sec: int
+    expected_cumulative_micro: int | None = None
+
+
+class ClearingLedger:
+    """One serialized SQLite connection per instance. Tool execution holds no lock."""
+
+    def __init__(self, db_path: str | Path, *, server_kp: KeyPair | None = None,
+                 endpoint_prices: Mapping[str, int] | None = None):
+        prices = ENDPOINT_PRICES if endpoint_prices is None else endpoint_prices
+        if not isinstance(prices, Mapping) or not prices:
+            raise SubcentError("E_INVALID_INPUT", "Expected a price table")
+        self.endpoint_prices = MappingProxyType(dict(prices))
+        for path, price in self.endpoint_prices.items():
+            require_int(price, name="price_micro")
+            if (not _matches(path, r"/[A-Za-z0-9_./-]{1,255}")
+                    or price != ENDPOINT_PRICES.get(path, price)):
+                raise SubcentError("E_INVALID_INPUT", "Invalid path or built-in price")
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False, timeout=10)
+        self._db.row_factory = sqlite3.Row
+        try:
+            self._db.execute("PRAGMA busy_timeout=10000")
+            mode = self._retry("PRAGMA journal_mode=WAL").fetchone()[0]
+            if mode != "wal" and str(db_path) != ":memory:":
+                raise sqlite3.OperationalError("WAL unavailable for ledger")
+            self._db.execute("PRAGMA synchronous=FULL")
+            self._db.execute("PRAGMA foreign_keys=ON")
+            with self._transaction() as db:
+                for statement in _TABLES:
+                    db.execute(statement)
+                row = db.execute("SELECT * FROM server_meta WHERE id=1").fetchone()
+                if row is None:
+                    self.server_kp = server_kp or KeyPair.generate()
+                    db.execute("INSERT INTO server_meta VALUES(1,?,?,?)", (
+                        self.server_kp.pubkey.hex(), _now(),
+                        self.server_kp.secret_bytes if server_kp is None else None,
+                    ))
+                else:
+                    if server_kp is None and row["signing_secret"] is None:
+                        raise SubcentError("E_INVALID_INPUT", "This ledger requires its injected signing key")
+                    self.server_kp = server_kp or KeyPair.from_secret(row["signing_secret"])
+                    if self.server_kp.pubkey.hex() != row["server_pubkey_hex"]:
+                        raise SubcentError("E_INVALID_INPUT", "Ledger signing key mismatch")
+        except BaseException:
+            self._db.close()
+            raise
+
+    @property
+    def server_pubkey_hex(self):
+        return self.server_kp.pubkey.hex()
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _retry(self, sql):
+        for attempt in range(5):
+            try:
+                return self._db.execute(sql)
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) & 255
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or attempt == 4:
+                    raise
+                time.sleep(0.01 * (2 ** attempt))
+
+    @contextmanager
+    def _transaction(self, *, read=False):
+        with self._lock:
+            self._retry("BEGIN" if read else "BEGIN IMMEDIATE")
+            try:
+                yield self._db
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
+
+    @staticmethod
+    def _check_tab(db, call):
+        """Read-only until all admission checks pass. Also used at commit."""
+        v = call.voucher
+        tab_id = v["tab_id"]
+        tab = db.execute("SELECT * FROM tabs WHERE tab_id=?", (tab_id,)).fetchone()
+        cap = v.get("tab_cap_micro", DEFAULT_TAB_CAP_MICRO)
+        payer = v[_key_field(v["schema"])]
+        hwm = mask = count = total = 0
+        if tab is not None:
+            if tab["status"] != "OPEN":
+                raise SubcentError("E_TAB_CLOSED", "Tab is settled")
+            _voucher_check(payer == tab["payer_pubkey_hex"], "Tab payer mismatch")
+            _voucher_check(all(tab[k] == v[k] for k in ("rail", "network", "seq_max"))
+                           and tab["tab_cap_micro"] == cap, "Tab terms changed")
+            hwm, mask = tab["hwm_seq"], int(tab["seen_mask_hex"], 16)
+            count, total = tab["calls_count"], tab["total_micro"]
+        hwm, mask = advance_seen_mask(hwm, mask, v["seq"], seq_max=v["seq_max"])
+        prior = db.execute(
+            "SELECT * FROM idempotency WHERE tab_id=? AND action_ref=?", (tab_id, call.action_ref)
+        ).fetchone()
+        if prior:
+            raise SubcentError("E_RETRY_LOOP_DETECTED", "Action already delivered", details={
+                "action_ref": call.action_ref, "prior_seq": prior["prior_seq"],
+                "prior_receipt_fragment": prior["receipt_fragment"],
+                "prior_response": _load_stored(prior["response_json"]), "incremental_spend_micro": 0,
+            })
+        total += v["amount_micro"]
+        if total > cap:
+            raise SubcentError("E_TAB_CAP_EXCEEDED", "Tab limit exceeded")
+        expected = call.expected_cumulative_micro
+        if expected is not None and (type(expected) is not int or expected != total):
+            raise SubcentError("E_HTTP402_INVALID", "Cumulative amount does not match tab")
+        return {
+            "tab_id": tab_id, "status": "OPEN", "seq_max": v["seq_max"], "tab_cap_micro": cap,
+            "hwm_seq": hwm, "seen_mask_hex": f"{mask:016x}", "calls_count": count + 1,
+            "total_micro": total,
+        }
+
+    @contextmanager
+    def _checked_tab(self, call):
+        # Persist a rejection counter only for an admission failure. An exception
+        # from any later write or signing operation rolls back the entire call.
+        with self._transaction() as db:
+            try:
+                state = self._check_tab(db, call)
+            except SubcentError as exc:
+                if exc.code in ("E_SEQ_REPLAY", "E_SEQ_TOO_OLD"):
+                    _bump(db, "replays_blocked")
+                elif exc.code == "E_RETRY_LOOP_DETECTED":
+                    _bump(db, "retry_loops_killed")
+                else:
+                    raise
+                rejected = exc
+            else:
+                yield db, state
+                return
+        raise rejected
+
+    def preflight_tab_call(
+        self, voucher: Mapping, *, endpoint: str, tool_name: str, args: Mapping, schema: Mapping,
+        protocol: str = "http", amount_micro: int | None = None,
+        idempotency_key: str | None = None, now_sec: int | None = None,
+        expected_cumulative_micro: int | None = None,
+    ) -> _Call:
+        """Authenticate against server-selected route, price and schema. No spend is reserved."""
+        if (type(endpoint) is not str or endpoint not in self.endpoint_prices
+                or not _matches(tool_name, r"[A-Za-z0-9_.-]{1,128}")
+                or (endpoint in ENDPOINT_PRICES and tool_name != endpoint[4:].replace("-", "_"))
+                or protocol not in PROTOCOLS):
+            raise SubcentError("E_INVALID_INPUT", "Unknown route, tool or protocol")
+        if not isinstance(args, Mapping) or not isinstance(schema, Mapping):
+            raise SubcentError("E_INVALID_INPUT", "Expected arguments and schema objects")
+        price = self.endpoint_prices[endpoint]
+        if amount_micro is not None:
+            _voucher_check(type(amount_micro) is int and amount_micro == price)
+        now = _now(now_sec)
+        schema_json = strict_jcs_bytes(dict(schema), utf16_keys=True)
+        schema_hash = compute_schema_sha256(strict_json_loads(schema_json))
+        v = verify_voucher(
+            voucher, expected_endpoint=endpoint, expected_tool_name=tool_name,
+            expected_amount_micro=price, expected_schema_sha256=schema_hash,
+        )
+        args_json = strict_jcs_bytes(dict(args), utf16_keys=True)
+        action = compute_action_ref(
+            tool_name if protocol == "mcp" else endpoint, strict_json_loads(args_json),
+            now_sec=now, idempotency_key=idempotency_key,
+        )
+        _voucher_check(v.get("action_ref", action) == action, "Action commitment mismatch")
+        call = _Call(MappingProxyType(v), protocol, args_json, schema_json, action, now,
+                     expected_cumulative_micro)
+        with self._checked_tab(call):
+            return call
+
+    def record_paid_call(
+        self, voucher: Mapping, *, execute: Callable, endpoint: str, tool_name: str,
+        args: Mapping, schema: Mapping, protocol: str = "http", amount_micro: int | None = None,
+        idempotency_key: str | None = None, now_sec: int | None = None,
+        expected_cumulative_micro: int | None = None,
+    ) -> dict:
+        """Run execute(args) or a zero-argument callback exactly once after preflight."""
+        call = self.preflight_tab_call(
+            voucher, endpoint=endpoint, tool_name=tool_name, args=args, schema=schema,
+            protocol=protocol, amount_micro=amount_micro, idempotency_key=idempotency_key,
+            now_sec=now_sec, expected_cumulative_micro=expected_cumulative_micro,
+        )
+        # Determine arity before invocation. A tool's own TypeError must never trigger a retry.
+        signature = inspect.signature(execute)
+        try:
+            signature.bind()
+        except TypeError:
+            inputs = (strict_json_loads(call.args_json),)
+        else:
+            inputs = ()
+        try:
+            payload = execute(*inputs)
+        except SubcentError as exc:
+            if exc.code == "E_SSRF_BLOCKED":
+                self.record_ssrf_block()
+            raise
+        return self.commit_paid_call(call, payload)
+
+    authorize_and_reserve_or_dedupe = record_paid_call
+
+    def commit_paid_call(self, call: _Call, payload: Mapping) -> dict:
+        """Latch delivery, recheck all mutable state, sign and save atomically."""
+        v, now = call.voucher, call.now_sec
+        if not isinstance(payload, Mapping):
+            raise SubcentError("E_DELIVERY_SCHEMA_MISMATCH", "Expected a delivery object")
+        try:
+            output = strict_jcs_bytes(dict(payload), utf16_keys=True)
+        except SubcentError as exc:
+            raise SubcentError("E_DELIVERY_SCHEMA_MISMATCH", "Noncanonical tool output") from exc
+        response = strict_json_loads(output, max_bytes=len(output))
+        schema_hash = enforce_schema_latch(
+            response, strict_json_loads(call.schema_json), v["expected_schema_sha256"]
+        )
+        with self._checked_tab(call) as (db, state):
+            tab_id = v["tab_id"]
+            amount = v["amount_micro"]
+            public = {
+                "unit": "USD_MICRO", "leaked_micro": 0, "custody_held_micro": 0,
+                "tab_id_sha256": _tab_hash(tab_id), "seq": v["seq"], "seq_max": v["seq_max"],
+                "endpoint": v["endpoint"], "tool_name": v["tool_name"], "rail": v["rail"],
+                "protocol": call.protocol, "amount_micro": amount, "created_at": now,
+                "action_ref": call.action_ref, "input_sha256": _sha(call.args_json),
+                "output_sha256": _sha(output), "schema_sha256": schema_hash,
+                "tab_cap_micro": state["tab_cap_micro"], "calls_count": state["calls_count"],
+                "total_micro": state["total_micro"],
+            }
+            receipt = build_receipt(CALL_RECEIPT_SCHEMA, public, self.server_kp)
+            fragment = receipt["proof_fragment"]
+            response_json = output.decode("utf-8")
+            db.execute(
+                """INSERT INTO tabs(tab_id,payer_pubkey_hex,rail,network,seq_max,tab_cap_micro,
+                   hwm_seq,seen_mask_hex,calls_count,total_micro,status,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,'OPEN',?) ON CONFLICT(tab_id) DO UPDATE SET
+                   hwm_seq=excluded.hwm_seq,seen_mask_hex=excluded.seen_mask_hex,
+                   calls_count=excluded.calls_count,total_micro=excluded.total_micro""",
+                (tab_id, v[_key_field(v["schema"])], v["rail"], v["network"], v["seq_max"],
+                 state["tab_cap_micro"], state["hwm_seq"], state["seen_mask_hex"],
+                 state["calls_count"], state["total_micro"], now),
+            )
+            db.execute(
+                """INSERT INTO calls(tab_id,seq,endpoint,tool_name,protocol,rail,amount_micro,
+                   action_ref,input_sha256,output_sha256,schema_sha256,receipt_fragment,response_json,
+                   created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (tab_id, v["seq"], v["endpoint"], v["tool_name"], call.protocol, v["rail"],
+                 amount, call.action_ref, public["input_sha256"], public["output_sha256"],
+                 schema_hash, fragment, response_json, now),
+            )
+            db.execute(
+                """INSERT INTO idempotency(tab_id,action_ref,prior_seq,endpoint,amount_micro,
+                   receipt_fragment,response_json,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                (tab_id, call.action_ref, v["seq"], v["endpoint"], amount, fragment, response_json, now),
+            )
+            _bump(db, "gross_micro_calls")
+            _bump(db, "gross_volume_micro", amount)
+            _bump(db, "endpoint:" + v["endpoint"])
+            _bump(db, "protocol:" + call.protocol)
+            _save_latest(db, "call", receipt, now)
+            return {
+                "ok": True, "unit": "USD_MICRO", "custody_held_micro": 0, "leaked_micro": 0,
+                "response": response, "receipt": receipt, "tab": state, "action_ref": call.action_ref,
+                "amount_micro": amount, "proof_fragment": fragment, "verify_url": receipt["verify_url"],
+            }
+
+    def settle_tab(
+        self, tab_id: str, *, payer_pubkey_hex: str | None = None, now_sec: int | None = None
+    ) -> dict:
+        if not _matches(tab_id, r"[ -~]{1,128}"):
+            raise SubcentError("E_INVALID_INPUT", "Invalid tab identifier")
+        now = _now(now_sec)
+        with self._transaction() as db:
+            tab = db.execute("SELECT * FROM tabs WHERE tab_id=?", (tab_id,)).fetchone()
+            if tab is None:
+                raise SubcentError("E_TAB_NOT_FOUND", "Unknown tab")
+            if payer_pubkey_hex is not None:
+                _voucher_check(tab["payer_pubkey_hex"] == payer_pubkey_hex, "Tab payer mismatch")
+            if tab["status"] == "SETTLED":
+                return _load_stored(tab["settlement_receipt_json"])
+            # Commit to a sequence-ordered list of fixed-width call digests.
+            commitment = hashlib.sha256(b"valun-subcent/calls/1\x00")
+            count = total = 0
+            for row in db.execute(
+                "SELECT endpoint,amount_micro,receipt_fragment FROM calls WHERE tab_id=? ORDER BY seq", (tab_id,)
+            ):
+                if row["amount_micro"] != self.endpoint_prices.get(row["endpoint"]):
+                    raise SubcentError("E_BUNDLE_FORMAT", "Inconsistent call price")
+                count += 1
+                total += row["amount_micro"]
+                commitment.update(hashlib.sha256(row["receipt_fragment"].encode("ascii")).digest())
+            if count != tab["calls_count"] or total != tab["total_micro"]:
+                raise SubcentError("E_BUNDLE_FORMAT", "Inconsistent tab totals")
+            payload = {
+                "unit": "USD_MICRO", "custody_held_micro": 0, "leaked_micro": 0,
+                "tab_id_sha256": _tab_hash(tab_id), "tab_cap_micro": tab["tab_cap_micro"],
+                "calls_count": count, "calls_sha256": commitment.hexdigest(),
+                "total_micro": total, "net_settlement_micro": total, "settlement_tickets": 1,
+                "batch_compression": f"{count} -> 1", "settled_at": now,
+                **fee_metrics(count, 1),
+            }
+            receipt = build_receipt(TAB_SETTLEMENT_SCHEMA, payload, self.server_kp)
+            result = {
+                "ok": True, **payload, "receipt": receipt, "proof_fragment": receipt["proof_fragment"],
+                "verify_url": receipt["verify_url"],
+            }
+            db.execute(
+                "UPDATE tabs SET status='SETTLED',settled_at=?,settlement_receipt_json=? WHERE tab_id=?",
+                (now, _json(result), tab_id),
+            )
+            _bump(db, "tabs_settled")
+            _bump(db, "calls_batched_total", count)
+            _save_latest(db, "settlement", receipt, now)
+            return result
+
+    def record_ssrf_block(self):
+        with self._transaction() as db:
+            _bump(db, "ssrf_blocked")
+
+    def get_latest_receipt(self) -> dict:
+        with self._transaction(read=True) as db:
+            row = db.execute("SELECT * FROM latest_receipt WHERE id=1").fetchone()
+            if not row:
+                return {}
+            return {
+                "ok": True, "kind": row["kind"], "proof_fragment": row["proof_fragment"],
+                "verify_url": VERIFY_BASE + row["proof_fragment"], "updated_at": row["updated_at"],
+                "bundle": _load_stored(row["bundle_json"]),
+            }
+
+    def get_stats(self) -> dict:
+        with self._transaction(read=True) as db:
+            counters = dict(db.execute("SELECT name,value FROM counters"))
+            opened = db.execute("SELECT COUNT(*) FROM tabs WHERE status='OPEN'").fetchone()[0]
+            latest = db.execute("SELECT proof_fragment FROM latest_receipt WHERE id=1").fetchone()
+        gross = counters.get("gross_micro_calls", 0)
+        settled = counters.get("tabs_settled", 0)
+        batched = counters.get("calls_batched_total", 0)
+        tickets = opened + settled
+        fees = fee_metrics(gross, tickets)
+        return {
+            "ok": True, "unit": "USD_MICRO", "custody_held_micro": 0, "leaked_micro": 0,
+            "api_keys_required": False, "gross_micro_calls": gross,
+            "gross_volume_micro": counters.get("gross_volume_micro", 0),
+            "calls_by_endpoint": {k: counters.get("endpoint:" + k, 0) for k in self.endpoint_prices},
+            "calls_by_protocol": {k: counters["protocol:" + k] for k in PROTOCOLS if "protocol:" + k in counters},
+            "tabs_open": opened, "tabs_settled": settled, "calls_batched_total": batched,
+            "batch_compression": f"{batched} -> {settled}",
+            "retry_loops_killed": counters.get("retry_loops_killed", 0),
+            "replays_blocked": counters.get("replays_blocked", 0),
+            "ssrf_blocked": counters.get("ssrf_blocked", 0),
+            "card_30c_floor_micro": fees["gross_card_30c_floor_avoided_micro"],
+            "mpp_50c_floor_micro": fees["gross_mpp_50c_floor_avoided_micro"],
+            "valun_per_call_fee_micro": 0, "effective_settlement_tickets": tickets, **fees,
+            "server_pubkey_hex": self.server_pubkey_hex,
+            "latest_proof_fragment": latest[0] if latest else None,
+            "latest_verify_url": VERIFY_BASE + latest[0] if latest else None,
+            "pii_present": False, "customer_secrets_present": False,
+        }

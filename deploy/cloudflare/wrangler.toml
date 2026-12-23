@@ -1,0 +1,8 @@
+name = "valun-subcent-endpoints"
+main = "worker.mjs"
+compatibility_date = "2026-07-28"
+
+[vars]
+ORIGIN_URL = "https://valun-subcent-endpoints.fly.dev"
+EDGE_FAST_402 = "1"
+VALUN_NETWORK = "valun:subcent-testnet"

@@ -1,0 +1,13 @@
+{
+  "name": "@valun/subcent-endpoints",
+  "version": "0.1.0",
+  "type": "module",
+  "private": false,
+  "scripts": {
+    "test": "node --test --test-isolation=none tests/test_node_e2e.mjs"
+  },
+  "exports": {
+    "./starter": "./starter/node/valun_tab.mjs"
+  },
+  "dependencies": {}
+}

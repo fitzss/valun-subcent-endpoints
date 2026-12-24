@@ -9,6 +9,7 @@ RUN --mount=type=bind,target=/build \
 RUN useradd --system --user-group --create-home valun && install -d -m 0700 -o valun -g valun /data
 COPY server/ server/
 COPY starter/ starter/
+COPY SKILL.md SKILL.md
 USER valun
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD python -B -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"

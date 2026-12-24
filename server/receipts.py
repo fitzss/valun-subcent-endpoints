@@ -13,11 +13,15 @@ from .errors import SubcentError
 from .jcs_strict import MAX_INT, is_digest, require_int
 
 CALL_RECEIPT_SCHEMA = "valun-subcent-call-receipt/1"
+L402_RECEIPT_SCHEMA = "valun-subcent-l402-receipt/1"
 TAB_SETTLEMENT_SCHEMA = "valun-subcent-tab-settlement/1"
 TELEMETRY_RECEIPT_SCHEMA = "valun-subcent-telemetry-receipt/1"
 VERIFY_BASE = "https://valun.tech/verify/#proof="
-RAILS = ("x402", "mpp", "valun_tab", "mcp")
+TAB_RAILS = ("x402", "mpp", "valun_tab", "mcp")
+RAILS = (*TAB_RAILS, "l402")
 PROTOCOLS = ("http", "http402", "rest", *RAILS)
+PAYMENT_RAILS = ("l402-mainnet", "l402-testnet", "l402-mock", "x402-testnet")
+L402_PAYMENT_RAILS = ("l402-mainnet", "l402-testnet", "l402-mock")
 
 _BUNDLE = {"schema", "payload", "evidence_hash", "server_pubkey_hex", "signature_hex"}
 _COMMON = {"unit", "custody_held_micro", "leaked_micro"}
@@ -25,6 +29,12 @@ _TAB = _COMMON | {"tab_id_sha256", "calls_count", "total_micro", "tab_cap_micro"
 _CALL_HASHES = {"action_ref", "input_sha256", "output_sha256", "schema_sha256"}
 _CALL = _TAB | _CALL_HASHES | {
     "seq", "seq_max", "endpoint", "tool_name", "rail", "protocol", "amount_micro", "created_at",
+}
+_CALL_OPTIONAL = {"payment_rail"}
+_L402_HASHES = {"payment_hash", "input_sha256", "output_sha256", "schema_sha256"}
+_L402 = _COMMON | _L402_HASHES | {
+    "endpoint", "tool_name", "rail", "protocol", "transport", "payment_rail",
+    "amount_micro", "amount_sats", "hold_invoice", "created_at",
 }
 
 
@@ -77,25 +87,55 @@ def _check_telemetry(p):
         _check(sum(counts.values()) == n)
     volume = sum(ENDPOINT_PRICES[k] * v for k, v in p["calls_by_endpoint"].items())
     _check(p["gross_volume_micro"] == volume)
-    _check(settled <= batched <= min(n, settled * 1_000_000))
-    _check(p["tabs_open"] <= n - batched <= p["tabs_open"] * 1_000_000)
+    l402_calls = p["calls_by_protocol"].get("l402", 0)
+    tab_calls = n - l402_calls
+    _check(tab_calls >= 0)
+    _check(settled <= batched <= min(tab_calls, settled * 1_000_000))
+    _check(p["tabs_open"] <= tab_calls - batched <= p["tabs_open"] * 1_000_000)
     _check(p["batch_compression"] == f"{batched} -> {settled}")
-    _check(p["effective_settlement_tickets"] == p["tabs_open"] + settled)
+    _check(p["effective_settlement_tickets"] == p["tabs_open"] + settled + l402_calls)
     _check(p["valun_per_call_fee_micro"] == 0)
     _check_fees(p, n, p["effective_settlement_tickets"])
     _check(p["card_30c_floor_micro"] == p["gross_card_30c_floor_avoided_micro"])
     _check(p["mpp_50c_floor_micro"] == p["gross_mpp_50c_floor_avoided_micro"])
 
 
+def _check_l402_call(p):
+    _check(set(p) == _L402)
+    _check(all(is_digest(p[k]) for k in _L402_HASHES))
+    _check(p["rail"] == "l402" and p["protocol"] == "l402")
+    _check(p["transport"] in ("http", "mcp"))
+    _check(p["payment_rail"] in L402_PAYMENT_RAILS)
+    _check(type(p["hold_invoice"]) is bool)
+    _check(_uint(p["amount_micro"]) and p["amount_micro"] >= 1)
+    _check(_uint(p["amount_sats"]) and p["amount_sats"] >= 1)
+    _check(_uint(p["created_at"]))
+    endpoint = p["endpoint"]
+    _check(type(endpoint) is str and re.fullmatch(r"/[A-Za-z0-9_./-]{1,255}", endpoint))
+    if endpoint in ENDPOINT_PRICES:
+        _check(p["tool_name"] == endpoint.removeprefix("/v1/").replace("-", "_"))
+        _check(p["amount_micro"] == ENDPOINT_PRICES[endpoint])
+    else:
+        _check(type(p["tool_name"]) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", p["tool_name"]))
+
+
 def _check_payload(schema, p):
-    _check(schema in (CALL_RECEIPT_SCHEMA, TAB_SETTLEMENT_SCHEMA, TELEMETRY_RECEIPT_SCHEMA))
+    _check(schema in (CALL_RECEIPT_SCHEMA, L402_RECEIPT_SCHEMA, TAB_SETTLEMENT_SCHEMA, TELEMETRY_RECEIPT_SCHEMA))
     _check(type(p) is dict and _COMMON <= p.keys() and p["unit"] == "USD_MICRO")
     for name in ("custody_held_micro", "leaked_micro"):
         _check(type(p[name]) is int and p[name] == 0)
     if schema == TELEMETRY_RECEIPT_SCHEMA:
         _check_telemetry(p)
         return
-    _check(set(p) == (_CALL if schema == CALL_RECEIPT_SCHEMA else _SETTLEMENT))
+    if schema == L402_RECEIPT_SCHEMA:
+        _check_l402_call(p)
+        return
+    if schema == CALL_RECEIPT_SCHEMA:
+        _check(_CALL <= p.keys() <= _CALL | _CALL_OPTIONAL)
+        if "payment_rail" in p:
+            _check(p["payment_rail"] in PAYMENT_RAILS)
+    else:
+        _check(set(p) == _SETTLEMENT)
     _check(is_digest(p["tab_id_sha256"]))
     n, total, cap = p["calls_count"], p["total_micro"], p["tab_cap_micro"]
     _check(all(_uint(v) for v in (n, total, cap)) and 1 <= n <= 1_000_000 and n <= total <= cap)
@@ -103,7 +143,7 @@ def _check_payload(schema, p):
         _check(all(is_digest(p[k]) for k in _CALL_HASHES))
         _check(all(_uint(p[k]) for k in ("seq", "seq_max", "amount_micro", "created_at")))
         _check(1 <= p["seq"] <= p["seq_max"] <= 1_000_000 and n <= p["seq_max"])
-        _check(p["rail"] in RAILS and p["protocol"] in PROTOCOLS)
+        _check(p["rail"] in TAB_RAILS and p["protocol"] in PROTOCOLS and p["protocol"] != "l402")
         endpoint = p["endpoint"]
         _check(type(endpoint) is str and re.fullmatch(r"/[A-Za-z0-9_./-]{1,255}", endpoint))
         if endpoint not in ENDPOINT_PRICES:

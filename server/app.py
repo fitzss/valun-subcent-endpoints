@@ -4,7 +4,9 @@ import argparse
 import os
 import re
 import secrets
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import DEFAULT_TAB_CAP_MICRO, SERVER_VERSION
@@ -12,8 +14,13 @@ from .clearing_strip import render_clearing_strip_html
 from .errors import SubcentError
 from .jcs_strict import compute_schema_sha256, require_int, strict_jcs_bytes, strict_json_loads
 from .ledger import ClearingLedger
+from .lightning_rail import (
+    DEFAULT_L402_EXPIRY_SEC, L402MacaroonCodec, LightningBackend,
+    lightning_backend_from_env, parse_btc_usd_price, price_micro_to_sats,
+)
 from .protocol import (
-    MCP_PROTOCOL_VERSION, build_mpp_challenge_headers, build_payment_response_headers,
+    MCP_PROTOCOL_VERSION, build_l402_challenge_headers, build_l402_response_headers,
+    build_mpp_challenge_headers, build_payment_response_headers,
     build_x402_challenge_header, parse_inbound_payment,
 )
 from .tools import TOOLS_BY_NAME, TOOLS_BY_PATH
@@ -28,10 +35,11 @@ _SECURITY = {
 _CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
 _ROUTES = {
     spec.path.replace("/v1/", "/v1/" + prefix): (spec, prefix.rstrip("/"))
-    for spec in TOOLS_BY_PATH.values() for prefix in ("", "x402/", "mpp/")
+    for spec in TOOLS_BY_PATH.values() for prefix in ("", "x402/", "mpp/", "l402/")
 }
-_INFO = {"/", "/strip", "/healthz", "/stats", "/receipt/latest",
+_INFO = {"/", "/strip", "/healthz", "/stats", "/receipt/latest", "/skill.md",
          "/.well-known/x402", "/.well-known/mcp.json"}
+_DEFAULT_SKILL_PATH = Path(__file__).resolve().parents[1] / "SKILL.md"
 
 
 def _rpc_error(ident, error, code=-32000):
@@ -79,7 +87,9 @@ def _check_spec(spec):
 class SubcentServerApp:
     def __init__(self, ledger: ClearingLedger, *, network=_NETWORK, public_base_url=None,
                  resolver=None, connect_fn=None, dns_transport=None, tls_probe_fn=None,
-                 strip_renderer=None, custom_spec=None, tab_cap_micro=DEFAULT_TAB_CAP_MICRO):
+                 strip_renderer=None, custom_spec=None, tab_cap_micro=DEFAULT_TAB_CAP_MICRO,
+                 ln_backend: LightningBackend | None = None, btc_usd_price: int | None = None,
+                 skill_path: str | Path | None = None):
         if type(network) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", network):
             raise _invalid()
         lower = network.lower()
@@ -96,6 +106,10 @@ class SubcentServerApp:
         self.public_base_url = (public_base_url or "").rstrip("/")
         self.strip_renderer = strip_renderer
         self.tab_cap_micro = require_int(tab_cap_micro, name="tab_cap_micro")
+        self.ln_backend = lightning_backend_from_env() if ln_backend is None else ln_backend
+        self.btc_usd_price = parse_btc_usd_price(btc_usd_price)
+        self.macaroons = L402MacaroonCodec(ledger.server_kp.secret_bytes)
+        self.skill_path = Path(skill_path) if skill_path is not None else _DEFAULT_SKILL_PATH
         self.tools = TOOLS_BY_NAME
         self.routes = _ROUTES
         self.custom = custom_spec is not None
@@ -120,6 +134,12 @@ class SubcentServerApp:
             html = (self.strip_renderer(stats) if self.strip_renderer else
                     render_clearing_strip_html(stats, self.ledger.get_latest_receipt(), self.tools.values()))
             return 200, html, {"Content-Security-Policy": _CSP}
+        if path == "/skill.md":
+            if not self.skill_path.is_file():
+                raise SubcentError("E_NOT_FOUND", "Skill manifest not found")
+            return 200, self.skill_path.read_text(encoding="utf-8"), {
+                "Content-Type": "text/markdown; charset=utf-8",
+            }
         if path == "/stats":
             return 200, self.ledger.get_stats(), {}
         if path == "/receipt/latest":
@@ -147,6 +167,8 @@ class SubcentServerApp:
         raise SubcentError("E_NOT_FOUND", "Unknown resource")
 
     def challenge(self, path, rail, spec, ident):
+        if rail == "l402":
+            return self.challenge_l402(path, spec, ident)
         token = secrets.token_urlsafe(16)
         headers = {"X-Valun-Schema-Sha256": spec.schema_sha256,
                    "X-Valun-Amount-Micro": str(spec.price_micro_usd)}
@@ -161,6 +183,42 @@ class SubcentServerApp:
         error = SubcentError("E_PAYMENT_REQUIRED", "Payment required", details={
             "endpoint": spec.path, "tool": spec.name, "network": self.network,
             "descriptor_sha256": spec.descriptor_sha256, **spec.descriptor["annotations"]})
+        return 402, _rpc_error(ident, error) if path == "/mcp" else error.as_dict(), headers
+
+    def challenge_l402(self, path, spec, ident):
+        if self.ln_backend is None:
+            raise SubcentError("E_LN_UNAVAILABLE", "Lightning L402 provider is not configured")
+        now = time.time_ns() // 1_000_000_000
+        amount_sats = price_micro_to_sats(spec.price_micro_usd, self.btc_usd_price)
+        invoice = self.ln_backend.create_invoice(
+            amount_sats=amount_sats,
+            memo=f"valun:{spec.name}:{spec.schema_sha256[:12]}",
+            expiry_sec=DEFAULT_L402_EXPIRY_SEC,
+            now_sec=now,
+        )
+        transport = "mcp" if path == "/mcp" else "http"
+        self.ledger.register_l402_invoice(
+            invoice, endpoint=spec.path, tool_name=spec.name, transport=transport,
+            amount_micro=spec.price_micro_usd, schema_sha256=spec.schema_sha256, now_sec=now,
+        )
+        macaroon = self.macaroons.mint(
+            payment_hash_hex=invoice.payment_hash_hex, endpoint=spec.path, tool_name=spec.name,
+            amount_micro=spec.price_micro_usd, amount_sats=invoice.amount_sats,
+            schema_sha256=spec.schema_sha256, payment_rail=invoice.payment_rail,
+            hold=invoice.is_hold, issued_at=now, expires_at=invoice.expires_at,
+        )
+        headers = build_l402_challenge_headers(
+            macaroon=macaroon, invoice=invoice.bolt11, amount_micro=spec.price_micro_usd,
+            amount_sats=invoice.amount_sats, schema_sha256=spec.schema_sha256,
+            payment_rail=invoice.payment_rail, payment_hash=invoice.payment_hash_hex,
+            hold_invoice=invoice.is_hold,
+        )
+        error = SubcentError("E_PAYMENT_REQUIRED", "Payment required", details={
+            "endpoint": spec.path, "tool": spec.name, "payment_rail": invoice.payment_rail,
+            "amount_sats": invoice.amount_sats, "payment_hash": invoice.payment_hash_hex,
+            "hold_invoice": invoice.is_hold, "descriptor_sha256": spec.descriptor_sha256,
+            **spec.descriptor["annotations"],
+        })
         return 402, _rpc_error(ident, error) if path == "/mcp" else error.as_dict(), headers
 
     def check_terms(self, voucher):
@@ -205,7 +263,17 @@ class SubcentServerApp:
         pin = headers.get("X-Valun-Schema-Sha256", spec.schema_sha256)
         if pin != spec.schema_sha256 and not (mcp and pin == spec.descriptor_sha256):
             raise SubcentError("E_SCHEMA_DRIFT", "Requested schema does not match current tool")
-        if headers.get("X-Payment-Protocol", "").strip().lower() == "mpp":
+        requested_protocol = headers.get("X-Payment-Protocol", "").strip().lower()
+        requested_rail = headers.get("X-Valun-Rail", "").strip().lower()
+        if requested_rail and requested_rail not in ("l402", "x402", "mpp", "valun_tab", "mcp"):
+            raise SubcentError("E_HTTP402_INVALID", "Unsupported payment rail")
+        if requested_rail == "l402" or requested_protocol == "l402":
+            if rail and rail != "l402":
+                raise SubcentError("E_HTTP402_INVALID", "Payment protocol does not match route")
+            rail = "l402"
+        elif requested_protocol == "mpp" or requested_rail == "mpp":
+            if rail and rail != "mpp":
+                raise SubcentError("E_HTTP402_INVALID", "Payment protocol does not match route")
             rail = "mpp"
         key = headers.get("Idempotency-Key", headers.get("X-Valun-Idempotency-Key"))
         if headers.get("X-Valun-Idempotency-Key", key) != key:
@@ -214,18 +282,47 @@ class SubcentServerApp:
         if ctx is None:
             return self.challenge(path, rail, spec, ident)
         protocol = ctx["protocol"]
-        voucher = ctx["voucher"]
         if rail and rail != protocol:
             raise SubcentError("E_HTTP402_INVALID", "Payment protocol does not match route")
-        self.check_terms(voucher)
-        if voucher.get("rail") != protocol and not (mcp and voucher.get("rail") == "mcp"):
-            raise SubcentError("E_VOUCHER_INVALID", "Voucher rail mismatch")
 
         def execute(inputs):
             output = spec.execute(inputs, **self.hooks[spec.name])
             if not self.custom and (not isinstance(output, dict) or output.get("schema_sha256") != spec.schema_sha256):
                 raise SubcentError("E_DELIVERY_SCHEMA_MISMATCH", "Incorrect delivery schema commitment")
             return output
+
+        if protocol == "l402":
+            if self.ln_backend is None:
+                raise SubcentError("E_LN_UNAVAILABLE", "Lightning L402 provider is not configured")
+            mac_payload = self.macaroons.verify(
+                ctx["macaroon"], expected_endpoint=spec.path, expected_tool_name=spec.name,
+                expected_amount_micro=spec.price_micro_usd, expected_schema_sha256=spec.schema_sha256,
+            )
+            result = self.ledger.execute_l402_call(
+                macaroon_payload=mac_payload, preimage_hex=ctx["preimage_hex"],
+                backend=self.ln_backend, execute=execute, endpoint=spec.path,
+                tool_name=spec.name, transport="mcp" if mcp else "http",
+                args=args, schema=spec.output_schema,
+            )
+            response_headers = build_l402_response_headers(result, spec.schema_sha256)
+            response = result["response"]
+            if mcp:
+                response = {"jsonrpc": "2.0", "id": ident, "result": {
+                    "structuredContent": response, "isError": False,
+                    "content": [{"type": "text", "text": strict_jcs_bytes(response).decode()}],
+                    "_meta": {
+                        "valun_proof": result["proof_fragment"], "verify_url": result["verify_url"],
+                        "schema_sha256": spec.schema_sha256, "descriptor_sha256": spec.descriptor_sha256,
+                        "payment_rail": result["payment_rail"], "payment_hash": result["payment_hash"],
+                        "amount_sats": result["amount_sats"],
+                    },
+                }}
+            return 200, response, response_headers
+
+        voucher = ctx["voucher"]
+        self.check_terms(voucher)
+        if voucher.get("rail") != protocol and not (mcp and voucher.get("rail") == "mcp"):
+            raise SubcentError("E_VOUCHER_INVALID", "Voucher rail mismatch")
 
         result = self.ledger.record_paid_call(
             voucher, endpoint=spec.path, tool_name=spec.name, schema=spec.output_schema,
@@ -260,11 +357,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.send_response_only(status)
         self.send_header("Connection", "close")
-        self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
+        merged = {**headers, **_SECURITY}
+        if not any(k.lower() == "content-type" for k in merged):
+            self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
         self.send_header("Content-Length", str(len(wire)))
         if getattr(self, "path", "") == "/mcp":
             self.send_header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
-        for k, v in {**headers, **_SECURITY}.items():
+        for k, v in merged.items():
             self.send_header(k, v)
         self.end_headers()
         if getattr(self, "command", None) != "HEAD":
@@ -314,7 +413,7 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _invalid()
             size = self._body_size()
             for name in ("MCP-Protocol-Version", "X-Valun-Schema-Sha256", "Idempotency-Key",
-                         "X-Valun-Idempotency-Key", "X-Payment-Protocol"):
+                         "X-Valun-Idempotency-Key", "X-Payment-Protocol", "X-Valun-Rail"):
                 if len(self.headers.get_all(name, [])) > 1:
                     raise _invalid()
             if path == "/stats?format=html" and self.command == "GET":
@@ -340,7 +439,8 @@ class _Handler(BaseHTTPRequestHandler):
                 code = {"E_JSON_FORMAT": -32700, "E_INVALID_INPUT": -32602,
                         "E_MCP_ERROR": -32600}.get(error.code, -32000)
                 data = _rpc_error(ident, error, getattr(error, "rpc_code", code))
-            response = error.http_status, data, {}
+            err_headers = {"X-Valun-Hold-Cancelled": "1"} if getattr(error, "hold_cancelled", False) else {}
+            response = error.http_status, data, err_headers
         except (TimeoutError, ConnectionError):
             response = 408, _invalid().as_dict(), {}
         except Exception:

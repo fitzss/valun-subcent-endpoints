@@ -147,7 +147,8 @@ class ValunTabEndpoint:
         if path == "/mcp":
             extra["MCP-Protocol-Version"] = MCP_PROTOCOL_VERSION
         extra.update(_SECURITY)
-        extra["Content-Type"] = ("text/html" if html else "application/json") + "; charset=utf-8"
+        if not any(k.lower() == "content-type" for k in extra):
+            extra["Content-Type"] = ("text/html" if html else "application/json") + "; charset=utf-8"
         extra["Content-Length"] = str(len(wire))
         start_response(f"{status} {HTTPStatus(status).phrase}", list(extra.items()))
         return [wire]

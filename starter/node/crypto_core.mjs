@@ -315,11 +315,15 @@ export function advanceSeenMask(hwm,mask,seq,seqMax=2048) {
 }
 
 export const prices = Object.freeze({'/v1/extract':3000,'/v1/verify-domain':4000,'/v1/audit-diff':8000})
-export const CALL = 'valun-subcent-call-receipt/1', SETTLEMENT = 'valun-subcent-tab-settlement/1'
+export const CALL = 'valun-subcent-call-receipt/1', L402 = 'valun-subcent-l402-receipt/1'
+export const SETTLEMENT = 'valun-subcent-tab-settlement/1'
 export const TELEMETRY = 'valun-subcent-telemetry-receipt/1'
 const VOUCHER = 'valun-subcent-voucher/1'
-const rails = ['x402','mpp','valun_tab','mcp']
+const tabRails = ['x402','mpp','valun_tab','mcp']
+const rails = [...tabRails,'l402']
 const protocols = ['http','http402','rest',...rails]
+const paymentRails = ['l402-mainnet','l402-testnet','l402-mock','x402-testnet']
+const l402PaymentRails = ['l402-mainnet','l402-testnet','l402-mock']
 const matches = (v,re) => typeof v === 'string' && re.test(v)
 const digest = v => matches(v,/^[0-9a-f]{64}$/)
 const key = v => matches(v,/^0[23][0-9a-f]{64}$/)
@@ -341,7 +345,7 @@ function voucherDigest(v) {
     'rail','network','expected_schema_sha256','issued_at','payer_pubkey_hex','signature_hex']
   valid(fields(v,required.concat(['tab_cap_micro','action_ref'].filter(k=>Object.hasOwn(v,k)))))
   valid(matches(v.tab_id,/^[ -~]{1,128}$/) && route(v.endpoint,v.tool_name))
-  valid(v.unit === 'USD_MICRO' && rails.includes(v.rail))
+  valid(v.unit === 'USD_MICRO' && tabRails.includes(v.rail))
   checkNetwork(v.network)
   check(Number.isInteger(v.seq_max) && v.seq_max <= 1000000,'E_SEQ_OUT_OF_RANGE')
   advanceSeenMask(0,0n,v.seq,v.seq_max)
@@ -400,15 +404,33 @@ function checkTelemetry(p) {
     }
     bundleCheck(total === n)
   }
-  bundleCheck(p.gross_volume_micro === volume && s <= b && b <= s*1000000 && o <= n-b && n-b <= o*1000000)
-  bundleCheck(p.batch_compression === b+' -> '+s && p.effective_settlement_tickets === o+s && p.valun_per_call_fee_micro === 0)
-  checkFees(p,n,o+s)
+  const l402Calls = p.calls_by_protocol.l402 ?? 0
+  const tabCalls = n - l402Calls
+  bundleCheck(tabCalls >= 0 && p.gross_volume_micro === volume && s <= b && b <= Math.min(tabCalls,s*1000000) &&
+    o <= tabCalls-b && tabCalls-b <= o*1000000)
+  bundleCheck(p.batch_compression === b+' -> '+s && p.effective_settlement_tickets === o+s+l402Calls &&
+    p.valun_per_call_fee_micro === 0)
+  checkFees(p,n,o+s+l402Calls)
   bundleCheck(p.card_30c_floor_micro === p.gross_card_30c_floor_avoided_micro &&
     p.mpp_50c_floor_micro === p.gross_mpp_50c_floor_avoided_micro)
+}
+const l402Hashes = ['payment_hash','input_sha256','output_sha256','schema_sha256']
+function checkL402(p) {
+  bundleCheck(fields(p,[...common,...l402Hashes,'endpoint','tool_name','rail','protocol',
+    'transport','payment_rail','amount_micro','amount_sats','hold_invoice','created_at']))
+  bundleCheck(l402Hashes.every(k=>digest(p[k])))
+  bundleCheck(p.rail === 'l402' && p.protocol === 'l402' && ['http','mcp'].includes(p.transport))
+  bundleCheck(l402PaymentRails.includes(p.payment_rail) && typeof p.hold_invoice === 'boolean')
+  bundleCheck(uint(p.amount_micro) && p.amount_micro > 0 && uint(p.amount_sats) && p.amount_sats > 0 && uint(p.created_at))
+  bundleCheck(route(p.endpoint,p.tool_name))
+  if (prices[p.endpoint]) {
+    bundleCheck(p.amount_micro === prices[p.endpoint] && p.tool_name === p.endpoint.slice(4).replaceAll('-','_'))
+  }
 }
 function checkPayload(schema,p) {
   bundleCheck(object(p) && p.unit === 'USD_MICRO' && p.custody_held_micro === 0 && p.leaked_micro === 0)
   if (schema === TELEMETRY) return checkTelemetry(p)
+  if (schema === L402) return checkL402(p)
   const {calls_count:n,total_micro:t,tab_cap_micro:cap,amount_micro:a,endpoint:path} = p
   bundleCheck([n,t,cap].every(uint) && n >= 1 && n <= 1000000 && n <= t && t <= cap && digest(p.tab_id_sha256))
   if (schema === SETTLEMENT) {
@@ -417,11 +439,13 @@ function checkPayload(schema,p) {
       p.net_settlement_micro === t && p.batch_compression === n+' -> 1')
     return checkFees(p,n,1)
   }
-  bundleCheck(schema === CALL && fields(p,[...tab,...hashes,'seq','seq_max','endpoint','tool_name',
-    'rail','protocol','amount_micro','created_at']))
+  const callFields = [...tab,...hashes,'seq','seq_max','endpoint','tool_name',
+    'rail','protocol','amount_micro','created_at'].concat(Object.hasOwn(p,'payment_rail') ? ['payment_rail'] : [])
+  bundleCheck(schema === CALL && fields(p,callFields))
+  if (Object.hasOwn(p,'payment_rail')) bundleCheck(paymentRails.includes(p.payment_rail))
   bundleCheck(hashes.every(k=>digest(p[k])) && [p.seq,p.seq_max,a,p.created_at].every(uint))
   bundleCheck(p.seq >= 1 && p.seq <= p.seq_max && n <= p.seq_max && p.seq_max <= 1000000)
-  bundleCheck(rails.includes(p.rail) && protocols.includes(p.protocol) && route(path,p.tool_name))
+  bundleCheck(tabRails.includes(p.rail) && protocols.includes(p.protocol) && p.protocol !== 'l402' && route(path,p.tool_name))
   const remainder = BigInt(t)-BigInt(a)
   bundleCheck(a > 0 && remainder >= BigInt(n-1) && (n > 1 || remainder === 0n))
   if (prices[path]) {

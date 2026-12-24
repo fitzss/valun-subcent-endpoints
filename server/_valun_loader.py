@@ -31,6 +31,20 @@ from valun_core.erc8004_accountability import (
     decode_proof_fragment,
     encode_proof_fragment,
 )
+from valun_core.lightning import (
+    Bolt11Error,
+    Bolt11Invoice,
+    Bolt11ValidationError,
+    HoldInvoiceSnapshot,
+    LightningCapabilityError,
+    LightningError,
+    LndRestAdapter,
+    LndRpcError,
+    encode_test_bolt11,
+    parse_bolt11,
+    validate_valun_bolt11,
+    verify_preimage,
+)
 from valun_core.passport import normalize_domain, parse_target_url
 from valun_core.schnorr import KeyPair, decode_point, encode_point, schnorr_sign, schnorr_verify
 

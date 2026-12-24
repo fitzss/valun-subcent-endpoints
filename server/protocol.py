@@ -78,6 +78,26 @@ def build_mpp_challenge_headers(amount_micro, *, challenge_id, realm, method, in
     }
 
 
+def build_l402_challenge_headers(
+    *, macaroon: str, invoice: str, amount_micro: int, amount_sats: int, schema_sha256: str,
+    payment_rail: str, payment_hash: str, hold_invoice: bool = False,
+) -> dict[str, str]:
+    _check(is_digest(schema_sha256) and is_digest(payment_hash))
+    _check(type(macaroon) is str and re.fullmatch(r"[A-Za-z0-9_.-]{16,16384}", macaroon))
+    _check(type(invoice) is str and re.fullmatch(r"ln[a-z0-9]{20,8192}", invoice))
+    headers = {
+        "WWW-Authenticate": f'L402 macaroon="{macaroon}", invoice="{invoice}"',
+        "X-Valun-Schema-Sha256": schema_sha256,
+        "X-Valun-Amount-Micro": str(_positive(amount_micro)),
+        "X-Valun-Amount-Sats": str(_positive(amount_sats)),
+        "X-Valun-Payment-Rail": _identifier(payment_rail),
+        "X-Valun-Payment-Hash": payment_hash,
+    }
+    if hold_invoice:
+        headers["X-Valun-Hold-Invoice"] = "1"
+    return headers
+
+
 def _objects(data, *fields):
     objects = [data]
     for field in fields:
@@ -150,9 +170,20 @@ def parse_inbound_payment(headers: Mapping[str, str]) -> dict | None:
     if "payment-signature" in h:
         ctx = _x402(_decode(h["payment-signature"]))
     elif "authorization" in h:
-        scheme, _, token = h["authorization"].partition(" ")
-        _check(scheme.lower() == "payment")
-        ctx = _mpp(_decode(token, url=True))
+        scheme, sep, token = h["authorization"].partition(" ")
+        _check(bool(sep) and bool(token))
+        low_scheme = scheme.lower()
+        if low_scheme == "payment":
+            ctx = _mpp(_decode(token, url=True))
+        elif low_scheme == "l402":
+            _check(not (h.keys() - {"authorization"}))
+            macaroon, colon, preimage = token.partition(":")
+            _check(bool(colon) and ":" not in preimage)
+            _check(re.fullmatch(r"[A-Za-z0-9_.-]{16,16384}", macaroon) is not None)
+            _check(preimage in ("", "hold") or re.fullmatch(r"[0-9a-f]{64}", preimage) is not None)
+            return {"protocol": "l402", "macaroon": macaroon, "preimage_hex": preimage}
+        else:
+            _check(False)
     else:
         seq = h.get("x-valun-seq", "")
         _check(re.fullmatch("[1-9][0-9]{0,18}", seq))
@@ -188,4 +219,20 @@ def build_payment_response_headers(protocol, payment_ctx, receipt_info, schema_s
     else:
         _check(protocol in ("valun_tab", "mcp"))
         headers["X-Valun-Receipt"] = _encode({**fields, "status": "success", "tab_id": tab}, url=True)
+    return headers
+
+
+def build_l402_response_headers(receipt_info: Mapping, schema_sha256: str) -> dict[str, str]:
+    headers = {
+        "X-Valun-Schema-Sha256": schema_sha256,
+        "X-Valun-Proof": receipt_info["proof_fragment"],
+        "X-Valun-Verify-Url": receipt_info["verify_url"],
+        "X-Valun-Payment-Rail": receipt_info["payment_rail"],
+        "X-Valun-Payment-Hash": receipt_info["payment_hash"],
+        "X-Valun-Amount-Micro": str(receipt_info["amount_micro"]),
+        "X-Valun-Amount-Sats": str(receipt_info["amount_sats"]),
+        "X-Valun-Custody-Micro": "0",
+    }
+    if receipt_info.get("preimage_hex"):
+        headers["X-Valun-Preimage"] = receipt_info["preimage_hex"]
     return headers

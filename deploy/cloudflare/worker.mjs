@@ -15,7 +15,7 @@ const blocked = v => typeof v === 'string' && /mainnet|^eip155:0*1$|^bip122:0000
 const json = (body,status=200,headers={}) => Response.json(body,{status,headers})
 const error = (error_code,status) => json({ok:false,error_code,...zero},status)
 const forwarded = ['accept','content-type','mcp-protocol-version','idempotency-key','payment-signature',
-  'x-payment-protocol','x-valun-idempotency-key',
+  'x-payment-protocol','x-valun-rail','x-valun-idempotency-key',
   'authorization','x-mpp-session-id','x-valun-tab-id','x-valun-seq','x-valun-voucher','x-valun-schema-sha256']
 
 function secure(response) {
@@ -24,7 +24,7 @@ function secure(response) {
       (headers.has('www-authenticate') || headers.has('x-mpp-challenge')))
     return secure(error('E_HTTP402_INVALID',502))
   for (const [k] of [...headers]) {
-    if (!/^(content-type|content-language|www-authenticate|payment-required|payment-response|payment-receipt|mcp-protocol-version|x-mpp-challenge|x-valun-(proof|verify-url|tab-id|seq|amount-micro|cumulative-micro|schema-sha256|receipt))$/i.test(k))
+    if (!/^(content-type|content-language|www-authenticate|payment-required|payment-response|payment-receipt|mcp-protocol-version|x-mpp-challenge|x-valun-(proof|verify-url|tab-id|seq|amount-micro|amount-sats|cumulative-micro|schema-sha256|receipt|payment-rail|payment-hash|preimage|hold-invoice|hold-cancelled))$/i.test(k))
       headers.delete(k)
   }
   headers.set('X-Content-Type-Options','nosniff')
@@ -118,11 +118,11 @@ async function route(req,env,send) {
     if (path === '/healthz') return json(common)
     if (path === '/.well-known/x402') return json({...common,x402Version:2,schemes:['valun-netted','exact'],
       maxBatchMicro:500000,resources:tools.map(t=>({url:url.origin+t.path,method:'POST',name:t.name,...t.annotations}))})
-    if (!['/','/strip','/stats','/receipt/latest'].includes(path) && !path.startsWith('/.well-known/'))
+    if (!['/','/strip','/stats','/receipt/latest','/skill.md'].includes(path) && !path.startsWith('/.well-known/'))
       return error('E_NOT_FOUND',404)
   } else {
     if (req.method !== 'POST') return error('E_METHOD_NOT_ALLOWED',405)
-    const canonical = path.replace(/^\/v1\/(?:mpp|x402)\//,'/v1/')
+    const canonical = path.replace(/^\/v1\/(?:mpp|x402|l402)\//,'/v1/')
     let tool = tools.find(t=>t.path === canonical)
     if (!tool && !mcp && !settle) return error('E_NOT_FOUND',404)
     body = await readBody(req)
@@ -130,9 +130,11 @@ async function route(req,env,send) {
     let data
     try { data = body.length ? JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body)) : {} }
     catch { return error('E_JSON_FORMAT',400) }
-    const credentials = [h.get('payment-signature'),h.get('x-valun-voucher'),h.get('authorization')]
+    const auth = h.get('authorization')
+    const credentials = [h.get('payment-signature'),h.get('x-valun-voucher'),
+      auth && /^L402 /i.test(auth) ? null : auth]
     if (hasMainnet(data) || credentials.some(mainnetHeader)) return error('E_MAINNET_BLOCKED',403)
-    if (h.has('authorization') && !/^Payment [\w-]+={0,2}$/i.test(h.get('authorization')))
+    if (h.has('authorization') && !/^(?:Payment [\w-]+={0,2}|L402 [A-Za-z0-9_.-]+:(?:[0-9a-f]{64}|hold)?)$/i.test(h.get('authorization')))
       return error('E_HTTP402_INVALID',400)
     if (mcp) {
       if ((h.get('mcp-protocol-version') ?? version) !== version) return error('E_MCP_ERROR',400)
@@ -140,7 +142,9 @@ async function route(req,env,send) {
     }
     const hasPayment = ['payment-signature','authorization','x-valun-voucher','x-mpp-session-id',
       'x-valun-tab-id','x-valun-seq'].some(name=>h.has(name))
-    if (tool && !hasPayment && env.EDGE_FAST_402 !== '0') {
+    const wantsL402 = path.startsWith('/v1/l402/') || h.get('x-valun-rail')?.toLowerCase() === 'l402' ||
+      h.get('x-payment-protocol')?.toLowerCase() === 'l402'
+    if (tool && !hasPayment && !wantsL402 && env.EDGE_FAST_402 !== '0') {
       const pin = h.get('x-valun-schema-sha256')
       if (pin !== null && pin !== tool.annotations.schema_sha256 && !(mcp && pin === tool.descriptor_sha256))
         return error('E_SCHEMA_DRIFT',409)

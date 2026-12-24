@@ -712,7 +712,9 @@ class ClearingLedger:
                 expected_amount_sats=amount_sats,
                 expected_payment_hash_hex=payment_hash_hex,
                 provider_name=backend.provider_name,
+                hold_invoice=bool(is_hold or backend.hold_invoice),
                 now_sec=now,
+                min_remaining_sec=0,
                 expected_payment_rail=payment_rail,
             )
 

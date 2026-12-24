@@ -21,7 +21,7 @@ import pytest
 
 from scripts.anti_custody_lint import scan as lint_scan
 from scripts.smoke_e2e import HOOKS as SMOKE_HOOKS
-from server._valun_loader import KeyPair, encode_test_bolt11, verify_preimage
+from server._valun_loader import KeyPair, encode_test_bolt11, parse_bolt11, verify_preimage
 from server.app import SubcentServerApp, create_http_server
 from server.errors import SubcentError
 from server.jcs_strict import strict_jcs_bytes, strict_json_loads
@@ -195,6 +195,160 @@ def test_l402_strict_bolt11_validation():
     parsed, rail = validate_l402_bolt11(mainnet_inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
                                         provider_name="phoenixd", now_sec=now)
     assert parsed.network == "bc" and rail == "l402-mainnet"
+
+
+PHOENIXD_SAMPLE_MAINNET_INVOICE = (
+    "lnbc400u1p4j6a3cpp5tggvxml8pn2pvzjy688jcmy7deqkusq3cjzm5c9f3ltrp4jgxqcqcqzyssp5f2pv9crflg9jdath"
+    "f946xkzmm55as3rwfses5ja439ssuke0ej9q9q7sqqqqqqqqqqqqqqqqqqqsqqqqqysgqdqa2eskcatwta3ksctwdejkchm0"
+    "wpjkumqz9gxqyz5vqrzjqwryaup9lh50kkranzgcdnn2fgvx390wgj5jd07rwr3vxeje0glcll7yc580uspgasqqqqlgqqqq"
+    "qeqqjq8sxujqlkpjcl5l2ylsxyc3l0ld08a25d352eeugqz3p377dntednsqmnp8zdr3cxdfyux62c3uxhgg5cqupke5gezx"
+    "hytx9ck4h5l6qqffg6m2"
+)
+PHOENIXD_FEATURE_PROFILE = (8, 14, 17, 49, 149)
+
+
+def test_phoenixd_feature_bit_profile_and_strict_rejections():
+    """Live phoenixd feature bits pass standard L402; AMP/keysend/hold-MPP/zero-amt/wrong-msat/<120s fail."""
+    sample_parsed = parse_bolt11(PHOENIXD_SAMPLE_MAINNET_INVOICE, allow_zero_amount=False)
+    assert sample_parsed.network == "bc"
+    assert sample_parsed.amount_msat == 40_000_000
+    assert sample_parsed.feature_bits == frozenset(PHOENIXD_FEATURE_PROFILE)
+    sample_ph_hex = sample_parsed.payment_hash.hex()
+    sample_now = sample_parsed.timestamp + 10
+
+    # Standard non-hold providers accept the real phoenixd mainnet invoice
+    for provider in ("phoenixd", "lnbits", "lnd"):
+        parsed, rail = validate_l402_bolt11(
+            PHOENIXD_SAMPLE_MAINNET_INVOICE,
+            expected_amount_sats=40_000,
+            expected_payment_hash_hex=sample_ph_hex,
+            provider_name=provider,
+            hold_invoice=False,
+            expected_network="bc",
+            expected_payment_rail="l402-mainnet",
+            now_sec=sample_now,
+        )
+        assert parsed.feature_bits == frozenset(PHOENIXD_FEATURE_PROFILE)
+        assert rail == "l402-mainnet"
+
+    # Hold-invoice mode strictly rejects the phoenixd invoice because of basic_mpp bit 17
+    with pytest.raises(SubcentError, match="forbidden feature bits"):
+        validate_l402_bolt11(
+            PHOENIXD_SAMPLE_MAINNET_INVOICE,
+            expected_amount_sats=40_000,
+            expected_payment_hash_hex=sample_ph_hex,
+            provider_name="lnd",
+            hold_invoice=True,
+            now_sec=sample_now,
+        )
+
+    # Corrupted Bech32 checksum strictly rejected
+    bad_checksum = PHOENIXD_SAMPLE_MAINNET_INVOICE[:-1] + ("q" if PHOENIXD_SAMPLE_MAINNET_INVOICE[-1] != "q" else "p")
+    with pytest.raises(SubcentError, match="E_L402_INVALID"):
+        validate_l402_bolt11(
+            bad_checksum,
+            expected_amount_sats=40_000,
+            expected_payment_hash_hex=sample_ph_hex,
+            provider_name="phoenixd",
+            now_sec=sample_now,
+        )
+
+    # Wrong network strictly rejected
+    with pytest.raises(SubcentError, match="E_L402_INVALID"):
+        validate_l402_bolt11(
+            PHOENIXD_SAMPLE_MAINNET_INVOICE,
+            expected_amount_sats=40_000,
+            expected_payment_hash_hex=sample_ph_hex,
+            provider_name="phoenixd",
+            expected_network="tb",
+            now_sec=sample_now,
+        )
+
+    # Remaining expiry < 120s strictly rejected; exact 120s passes
+    with pytest.raises(SubcentError, match="remaining expiry"):
+        validate_l402_bolt11(
+            PHOENIXD_SAMPLE_MAINNET_INVOICE,
+            expected_amount_sats=40_000,
+            expected_payment_hash_hex=sample_ph_hex,
+            provider_name="phoenixd",
+            now_sec=sample_parsed.expires_at - 119,
+        )
+    validate_l402_bolt11(
+        PHOENIXD_SAMPLE_MAINNET_INVOICE,
+        expected_amount_sats=40_000,
+        expected_payment_hash_hex=sample_ph_hex,
+        provider_name="phoenixd",
+        now_sec=sample_parsed.expires_at - 120,
+    )
+
+    now = int(time.time())
+    ph = hashlib.sha256(b"phoenixd-profile-regression").digest()
+
+    # Synthesized phoenixd profile (with optional 17 or required 16 basic_mpp) passes standard L402
+    for mpp_bit in (16, 17):
+        bits = (8, 14, mpp_bit, 49, 149)
+        inv = encode_test_bolt11(
+            payment_hash=ph, timestamp=now, network="bc", amount_sats=3, expiry=600, feature_bits=bits
+        )
+        for provider in ("phoenixd", "lnbits", "lnd"):
+            parsed, rail = validate_l402_bolt11(
+                inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
+                provider_name=provider, hold_invoice=False, expected_network="bc", now_sec=now,
+            )
+            assert parsed.amount_msat == 3000 and rail == "l402-mainnet"
+        # Hold-invoice mode strictly rejects both basic_mpp bits 16 and 17
+        with pytest.raises(SubcentError, match="forbidden feature bits"):
+            validate_l402_bolt11(
+                inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
+                provider_name="lnd", hold_invoice=True, now_sec=now,
+            )
+
+    # AMP (30/31) and keysend (54/55) are ALWAYS rejected even on standard phoenixd/lnbits/lnd
+    for bad_bit in (30, 31, 54, 55):
+        bad_inv = encode_test_bolt11(
+            payment_hash=ph, timestamp=now, network="bc", amount_sats=3, expiry=600,
+            feature_bits=(*PHOENIXD_FEATURE_PROFILE, bad_bit),
+        )
+        for provider in ("phoenixd", "lnbits", "lnd"):
+            with pytest.raises(SubcentError, match="forbidden feature bits"):
+                validate_l402_bolt11(
+                    bad_inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
+                    provider_name=provider, hold_invoice=False, now_sec=now,
+                )
+
+    # Zero-amount invoice with phoenixd bits strictly rejected
+    zero_amt = encode_test_bolt11(
+        payment_hash=ph, timestamp=now, network="bc", expiry=600, feature_bits=PHOENIXD_FEATURE_PROFILE
+    )
+    with pytest.raises(SubcentError, match="E_L402_INVALID"):
+        validate_l402_bolt11(
+            zero_amt, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
+            provider_name="phoenixd", now_sec=now,
+        )
+
+    # Wrong exact msat (both off-by-1-msat and off-by-1-sat) with phoenixd bits strictly rejected
+    for wrong_msat in (2999, 3001, 4000):
+        wrong_inv = encode_test_bolt11(
+            payment_hash=ph, timestamp=now, network="bc", amount_msat=wrong_msat, expiry=600,
+            feature_bits=PHOENIXD_FEATURE_PROFILE,
+        )
+        with pytest.raises(SubcentError, match="amount mismatch"):
+            validate_l402_bolt11(
+                wrong_inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
+                provider_name="phoenixd", now_sec=now,
+            )
+
+    # Wrong payment_hash strictly rejected
+    other_ph = hashlib.sha256(b"other-hash").digest()
+    good_inv = encode_test_bolt11(
+        payment_hash=ph, timestamp=now, network="bc", amount_sats=3, expiry=600,
+        feature_bits=PHOENIXD_FEATURE_PROFILE,
+    )
+    with pytest.raises(SubcentError, match="payment_hash mismatch"):
+        validate_l402_bolt11(
+            good_inv, expected_amount_sats=3, expected_payment_hash_hex=other_ph.hex(),
+            provider_name="phoenixd", now_sec=now,
+        )
 
 
 def test_l402_challenge_preimage_replay_and_offline_proof_all_routes():
@@ -599,7 +753,8 @@ def test_phoenixd_and_lnbits_adapters_mainnet_vs_testnet_honesty():
                 form = urllib.parse.parse_qs(raw)
                 sats = int(form["amountSat"][0])
                 bolt11 = encode_test_bolt11(
-                    payment_hash=ph, timestamp=now, network=mode["network"], amount_sats=sats, expiry=600
+                    payment_hash=ph, timestamp=now, network=mode["network"], amount_sats=sats, expiry=600,
+                    feature_bits=PHOENIXD_FEATURE_PROFILE,
                 )
                 return self._send_json(200, {"serialized": bolt11, "paymentHash": ph.hex()})
             if self.path == "/api/v1/payments":

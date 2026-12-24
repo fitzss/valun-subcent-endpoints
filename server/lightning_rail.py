@@ -36,7 +36,16 @@ from .jcs_strict import MAX_INT, is_digest, require_int, strict_jcs_bytes, stric
 
 DEFAULT_BTC_USD_PRICE = 100_000
 DEFAULT_L402_EXPIRY_SEC = 600
+DEFAULT_L402_MIN_REMAINING_SEC = 120
 VALID_LN_PROVIDERS = frozenset({"lnd", "phoenixd", "lnbits", "mock"})
+STANDARD_L402_MPP_PROVIDERS = frozenset({"phoenixd", "lnbits", "lnd"})
+# BOLT9 feature-bit policy:
+# - AMP (30/31) and keysend (54/55) are ALWAYS forbidden (break invoice preimage binding).
+# - basic_mpp (16/17) is strictly forbidden in hold-invoice mode (single-HTLC accounting),
+#   while allowed for standard non-hold L402 providers (phoenixd, lnbits, non-hold lnd)
+#   alongside modern Lightning routing bits (e.g., phoenixd's {8, 14, 17, 49, 149}).
+ALWAYS_FORBIDDEN_FEATURE_BITS = frozenset({30, 31, 54, 55})
+HOLD_FORBIDDEN_FEATURE_BITS = frozenset({16, 17})
 L402_PAYMENT_RAILS = ("l402-mainnet", "l402-testnet", "l402-mock")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -132,27 +141,47 @@ def validate_l402_bolt11(
     expected_amount_sats: int,
     expected_payment_hash_hex: str | None = None,
     provider_name: str,
+    hold_invoice: bool = False,
     now_sec: int | None = None,
+    min_remaining_sec: int = DEFAULT_L402_MIN_REMAINING_SEC,
+    expected_network: str | None = None,
     expected_payment_rail: str | None = None,
 ) -> tuple[Bolt11Invoice, str]:
     """Strictly validate a BOLT11 invoice using valun_core.lightning.parse_bolt11."""
     require_int(expected_amount_sats, name="expected_amount_sats")
+    require_int(min_remaining_sec, name="min_remaining_sec", allow_zero=True)
+    if type(hold_invoice) is not bool:
+        raise SubcentError("E_L402_INVALID", "Invalid hold_invoice flag")
     now = _now_ts(now_sec)
     try:
         parsed = parse_bolt11(bolt11, allow_zero_amount=False)
     except (Bolt11Error, LightningError) as exc:
         raise SubcentError("E_L402_INVALID", "Malformed BOLT11 invoice") from exc
-    if parsed.amount_msat is None or parsed.amount_msat != expected_amount_sats * 1000:
+    if parsed.amount_msat is None or parsed.amount_msat <= 0 or parsed.amount_msat != expected_amount_sats * 1000:
         raise SubcentError("E_L402_INVALID", "BOLT11 invoice amount mismatch")
-    if parsed.forbidden_features_present:
+    if not isinstance(parsed.payment_hash, bytes) or len(parsed.payment_hash) != 32:
+        raise SubcentError("E_L402_INVALID", "Invalid BOLT11 payment_hash")
+    if hold_invoice or provider_name not in STANDARD_L402_MPP_PROVIDERS:
+        forbidden_bits = ALWAYS_FORBIDDEN_FEATURE_BITS | HOLD_FORBIDDEN_FEATURE_BITS
+    else:
+        forbidden_bits = ALWAYS_FORBIDDEN_FEATURE_BITS
+    if parsed.feature_bits & forbidden_bits:
         raise SubcentError("E_L402_INVALID", "BOLT11 invoice contains forbidden feature bits")
-    if parsed.expires_at <= now:
+    remaining_sec = parsed.expires_at - now
+    if remaining_sec <= 0:
         raise SubcentError("E_L402_INVALID", "BOLT11 invoice expired")
+    if remaining_sec < min_remaining_sec:
+        raise SubcentError(
+            "E_L402_INVALID",
+            f"BOLT11 invoice remaining expiry below {min_remaining_sec}s minimum",
+        )
     if expected_payment_hash_hex is not None:
         if not is_digest(expected_payment_hash_hex):
             raise SubcentError("E_L402_INVALID", "Invalid payment hash")
         if not hmac.compare_digest(parsed.payment_hash, bytes.fromhex(expected_payment_hash_hex)):
             raise SubcentError("E_L402_INVALID", "BOLT11 payment_hash mismatch")
+    if expected_network is not None and parsed.network != expected_network:
+        raise SubcentError("E_L402_INVALID", "BOLT11 network mismatch")
     rail = derive_payment_rail(provider_name, parsed.network)
     if expected_payment_rail is not None and rail != expected_payment_rail:
         raise SubcentError("E_L402_INVALID", "BOLT11 network does not match payment_rail")
@@ -297,6 +326,7 @@ class LndLightningBackend:
             expected_amount_sats=amount_sats,
             expected_payment_hash_hex=ph_hex,
             provider_name=self.provider_name,
+            hold_invoice=self.hold_invoice,
             now_sec=now,
         )
         return CreatedInvoice(
@@ -414,6 +444,7 @@ class PhoenixdLightningBackend:
             expected_amount_sats=amount_sats,
             expected_payment_hash_hex=expected_hash,
             provider_name=self.provider_name,
+            hold_invoice=self.hold_invoice,
             now_sec=now,
         )
         return CreatedInvoice(
@@ -497,6 +528,7 @@ class LnbitsLightningBackend:
             expected_amount_sats=amount_sats,
             expected_payment_hash_hex=expected_hash,
             provider_name=self.provider_name,
+            hold_invoice=self.hold_invoice,
             now_sec=now,
         )
         return CreatedInvoice(
@@ -576,6 +608,7 @@ class MockLightningBackend:
                 expected_amount_sats=amount_sats,
                 expected_payment_hash_hex=payment_hash.hex(),
                 provider_name=self.provider_name,
+                hold_invoice=self.hold_invoice,
                 now_sec=now,
             )
             ph_hex = payment_hash.hex()

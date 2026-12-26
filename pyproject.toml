@@ -7,6 +7,9 @@ dependencies = ["valun-core==1.2.1"]
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 
+[dependency-groups]
+parallel = ["pytest-xdist>=3.6,<4"]
+
 [project.scripts]
 valun-subcent-server = "server.app:main"
 

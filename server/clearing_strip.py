@@ -106,7 +106,9 @@ def _panel(latest):
 <code>evidence_hash · {_e(digest)}</code><code>#proof={_e(proof[:62])}…</code>{link}</div>"""
 
 
-def render_clearing_strip_html(stats, latest_receipt=None, tools=None):
+def render_clearing_strip_html(
+    stats, latest_receipt=None, tools=None, *, network=None, x402_rail=None, l402_enabled=False
+):
     metrics = (
         ("Gross Micro-Calls", "gross_micro_calls"), ("Gross Volume", "gross_volume_micro"),
         ("Tabs Batched · N → 1", "batch_compression"), ("Retry Loops Killed", "retry_loops_killed"),
@@ -120,17 +122,30 @@ def render_clearing_strip_html(stats, latest_receipt=None, tools=None):
         display = _usd(value) if key.endswith("_micro") else _e(value)
         counters += f"<div><dt>{_e(label)}</dt><dd>{display}</dd></div>"
     cards = ""
+    rail_line = (
+        "x402 V2 (Base USDC) · L402 · MCP"
+        if x402_rail == "x402-base-mainnet"
+        else "x402 V2 · MPP · Valun L1 Tab · MCP"
+    )
     for spec in tools if tools is not None else TOOLS_BY_NAME.values():
         price = _usd(spec.price_micro_usd)
         if price.endswith("000"):
             price = price[:-3]
         cards += f"""<article class="slab"><h3><b>POST</b> <code>{_e(spec.path)}</code></h3>
 <strong>{price}</strong><small>Per call</small><p><code>schema_sha256<br>{_e(spec.schema_sha256[:20])}…</code></p>
-<p>x402 V2 · MPP · Valun L1 Tab · MCP</p></article>"""
+<p>{_e(rail_line)}</p></article>"""
+    badge = "BASE MAINNET USDC" if x402_rail == "x402-base-mainnet" else "TESTNET"
+    if l402_enabled:
+        badge += " + L402"
+    footer_note = (
+        "Each refresh reads the ledger. Base Mainnet USDC (eip155:8453) and Lightning L402 settle non-custodially with zero balance held."
+        if x402_rail == "x402-base-mainnet"
+        else "Each refresh reads the ledger. Fee comparisons use fixed per-ticket floors. Settlement records summarize signed testnet calls. No funds move."
+    )
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Valun · Dichroic Clearing Strip</title><style>{_STYLE}</style></head>
-<body><main><header><div><small><b>VALUN</b> / TESTNET</small><h1>Dichroic Clearing Strip</h1>
+<body><main><header><div><small><b>VALUN</b> / {_e(badge)}</small><h1>Dichroic Clearing Strip</h1>
 <nav><b>$0.00 CUSTODY</b><span>0 API KEYS</span><span>valun-core==1.2.1</span>
 <span>MCP {_e(MCP_PROTOCOL_VERSION)}</span></nav></div>
 <svg viewBox="0 0 184 184" role="img" aria-label="Equilibrium">{_halo()}</svg></header>
@@ -143,5 +158,4 @@ def render_clearing_strip_html(stats, latest_receipt=None, tools=None):
 <section><h2>Price Anything · 5 lines</h2><div class="code">
 <div class="slab"><small>Python</small><pre>{_e(_PY)}</pre></div>
 <div class="slab"><small>Node 24</small><pre>{_e(_JS)}</pre></div></div></section>
-<footer>Each refresh reads the ledger. Fee comparisons use fixed per-ticket floors.
-Settlement records summarize signed testnet calls. No funds move.</footer></main></body></html>"""
+<footer>{_e(footer_note)}</footer></main></body></html>"""

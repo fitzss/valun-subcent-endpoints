@@ -1,0 +1,16 @@
+# Smithery.ai configuration for Valun Sub-Cent Endpoints
+# Remote live endpoint (zero API keys): https://valun-subcent-endpoints.fly.dev/mcp
+runtime: "container"
+build:
+  dockerfile: "Dockerfile"
+  dockerBuildPath: "."
+
+startCommand:
+  type: "http"
+  configSchema:
+    type: "object"
+    title: "Valun Sub-Cent Endpoints (Zero API Keys)"
+    description: "No API keys or accounts required. Tools settle pay-per-delivery over Lightning L402 or x402 V2 Base Mainnet USDC."
+    required: []
+    properties: {}
+  exampleConfig: {}

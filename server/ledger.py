@@ -27,7 +27,11 @@ from .lightning_rail import (
 )
 from .receipts import (
     CALL_RECEIPT_SCHEMA, L402_RECEIPT_SCHEMA, PROTOCOLS, TAB_RAILS, TAB_SETTLEMENT_SCHEMA,
-    VERIFY_BASE, build_receipt, fee_metrics,
+    VERIFY_BASE, X402_RECEIPT_SCHEMA, build_receipt, fee_metrics,
+)
+from .x402_rail import (
+    X402_FACILITATOR_PAYMENT_RAILS, X402FacilitatorBackend, compute_settlement_ref_sha256,
+    compute_x402_payer_sha256, compute_x402_payment_id,
 )
 
 _MASK = (1 << 64) - 1
@@ -176,6 +180,28 @@ _TABLES = (
         input_sha256 TEXT, output_sha256 TEXT, receipt_fragment TEXT,
         created_at INTEGER NOT NULL, settled_at INTEGER
     )""",
+    """CREATE TABLE IF NOT EXISTS x402_payments(
+        payment_id TEXT PRIMARY KEY, payer_sha256 TEXT NOT NULL, network TEXT NOT NULL,
+        asset TEXT NOT NULL, scheme TEXT NOT NULL, settlement_mode TEXT NOT NULL,
+        facilitator TEXT NOT NULL, payment_rail TEXT NOT NULL, endpoint TEXT NOT NULL,
+        tool_name TEXT NOT NULL, transport TEXT NOT NULL CHECK(transport IN ('http','mcp')),
+        amount_micro INTEGER NOT NULL, action_ref TEXT NOT NULL, tab_id TEXT,
+        schema_sha256 TEXT NOT NULL, input_sha256 TEXT NOT NULL, output_sha256 TEXT NOT NULL,
+        settlement_ref_sha256 TEXT NOT NULL, receipt_fragment TEXT NOT NULL,
+        response_json TEXT NOT NULL, created_at INTEGER NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS x402_idempotency(
+        payer_sha256 TEXT NOT NULL, action_ref TEXT NOT NULL,
+        prior_payment_id TEXT NOT NULL REFERENCES x402_payments(payment_id),
+        endpoint TEXT NOT NULL, amount_micro INTEGER NOT NULL, receipt_fragment TEXT NOT NULL,
+        response_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+        PRIMARY KEY(payer_sha256, action_ref)
+    )""",
+    """CREATE TABLE IF NOT EXISTS x402_spend_caps(
+        payer_sha256 TEXT NOT NULL, scope_id TEXT NOT NULL, cap_micro INTEGER NOT NULL,
+        spent_micro INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY(payer_sha256, scope_id)
+    )""",
 )
 
 
@@ -256,6 +282,8 @@ class ClearingLedger:
         self.benchmark_pubkeys = parse_benchmark_pubkeys(benchmark_pubkeys)
         self._l402_locks_guard = threading.Lock()
         self._l402_locks: dict[str, threading.Lock] = {}
+        self._x402_locks_guard = threading.Lock()
+        self._x402_locks: dict[str, threading.Lock] = {}
         for path, price in self.endpoint_prices.items():
             require_int(price, name="price_micro")
             if (not _matches(path, r"/[A-Za-z0-9_./-]{1,255}")
@@ -825,6 +853,266 @@ class ClearingLedger:
                 raise race_rejected
             return result
 
+    def _x402_payer_lock(self, payer_sha256: str) -> threading.Lock:
+        with self._x402_locks_guard:
+            lock = self._x402_locks.get(payer_sha256)
+            if lock is None:
+                lock = threading.Lock()
+                self._x402_locks[payer_sha256] = lock
+            return lock
+
+    def execute_x402_facilitator_call(
+        self,
+        *,
+        payment_ctx: Mapping[str, Any],
+        backend: X402FacilitatorBackend,
+        execute: Callable,
+        endpoint: str,
+        tool_name: str,
+        transport: str,
+        args: Mapping[str, Any],
+        schema: Mapping[str, Any],
+        idempotency_key: str | None = None,
+        tab_cap_micro: int = DEFAULT_TAB_CAP_MICRO,
+        now_sec: int | None = None,
+    ) -> dict:
+        if (
+            type(endpoint) is not str
+            or endpoint not in self.endpoint_prices
+            or transport not in ("http", "mcp")
+            or not isinstance(args, Mapping)
+            or not isinstance(schema, Mapping)
+            or backend.payment_rail not in X402_FACILITATOR_PAYMENT_RAILS
+        ):
+            raise SubcentError("E_INVALID_INPUT", "Invalid x402 call parameters")
+
+        now = _now(now_sec)
+        amount_micro = self.endpoint_prices[endpoint]
+        schema_json = strict_jcs_bytes(dict(schema), utf16_keys=True)
+        expected_schema_sha256 = compute_schema_sha256(strict_json_loads(schema_json))
+        args_json = strict_jcs_bytes(dict(args), utf16_keys=True)
+        action_ref = compute_action_ref(
+            tool_name if transport == "mcp" else endpoint,
+            strict_json_loads(args_json),
+            now_sec=now,
+            idempotency_key=idempotency_key,
+        )
+
+        accepted = payment_ctx["accepted"]
+        auth = payment_ctx["authorization"]
+        payment_payload = payment_ctx["payment_payload"]
+        requirements = backend.match_requirements(
+            accepted,
+            amount_micro=amount_micro,
+            schema_sha256=expected_schema_sha256,
+            max_batch_micro=tab_cap_micro,
+        )
+        valid_after = int(auth["validAfter"])
+        valid_before = int(auth["validBefore"])
+        if now < valid_after or now >= valid_before:
+            raise SubcentError("E_X402_INVALID", "x402 payment authorization outside validity window")
+
+        payer = auth["from"]
+        payer_sha256 = compute_x402_payer_sha256(payer)
+        payment_id = compute_x402_payment_id(
+            network=backend.network,
+            asset=backend.asset,
+            payer=payer,
+            nonce=auth["nonce"],
+        )
+        scope_id = payment_ctx.get("tab_id")
+        requested_cap = payment_ctx.get("max_batch_micro")
+        effective_cap = tab_cap_micro
+        if requested_cap is not None:
+            require_int(requested_cap, name="max_batch_micro")
+            if requested_cap > tab_cap_micro:
+                raise SubcentError("E_TAB_CAP_EXCEEDED", "Tab limit exceeded")
+            effective_cap = requested_cap
+
+        with self._x402_payer_lock(payer_sha256):
+            with self._transaction() as db:
+                existing = db.execute(
+                    "SELECT payment_id FROM x402_payments WHERE payment_id=?",
+                    (payment_id,),
+                ).fetchone()
+                if existing is not None:
+                    _bump(db, "replays_blocked")
+                    rejected: SubcentError | None = SubcentError(
+                        "E_X402_REPLAY", "x402 payment authorization already redeemed"
+                    )
+                else:
+                    prior = db.execute(
+                        "SELECT * FROM x402_idempotency WHERE payer_sha256=? AND action_ref=?",
+                        (payer_sha256, action_ref),
+                    ).fetchone()
+                    if prior is not None:
+                        _bump(db, "retry_loops_killed")
+                        rejected = SubcentError(
+                            "E_RETRY_LOOP_DETECTED",
+                            "Action already delivered",
+                            details={
+                                "action_ref": action_ref,
+                                "prior_payment_id": prior["prior_payment_id"],
+                                "prior_receipt_fragment": prior["receipt_fragment"],
+                                "prior_response": _load_stored(prior["response_json"]),
+                                "incremental_spend_micro": 0,
+                            },
+                        )
+                    else:
+                        rejected = None
+                        if scope_id is not None:
+                            cap_row = db.execute(
+                                "SELECT cap_micro, spent_micro FROM x402_spend_caps WHERE payer_sha256=? AND scope_id=?",
+                                (payer_sha256, scope_id),
+                            ).fetchone()
+                            if cap_row is not None:
+                                if cap_row["cap_micro"] != effective_cap:
+                                    raise SubcentError("E_X402_INVALID", "Spend cage cap changed for session tab")
+                                if cap_row["spent_micro"] + amount_micro > cap_row["cap_micro"]:
+                                    raise SubcentError("E_TAB_CAP_EXCEEDED", "Tab limit exceeded")
+                            elif amount_micro > effective_cap:
+                                raise SubcentError("E_TAB_CAP_EXCEEDED", "Tab limit exceeded")
+            if rejected is not None:
+                raise rejected
+
+            verify_res = backend.verify(payment_payload, requirements)
+            if not verify_res.is_valid:
+                raise SubcentError("E_X402_INVALID", "x402 facilitator rejected payment verification")
+
+            signature = inspect.signature(execute)
+            try:
+                signature.bind()
+            except TypeError:
+                inputs = (strict_json_loads(args_json),)
+            else:
+                inputs = ()
+
+            try:
+                payload = execute(*inputs)
+                if not isinstance(payload, Mapping):
+                    raise SubcentError("E_DELIVERY_SCHEMA_MISMATCH", "Expected a delivery object")
+                try:
+                    output = strict_jcs_bytes(dict(payload), utf16_keys=True)
+                except SubcentError as exc:
+                    raise SubcentError("E_DELIVERY_SCHEMA_MISMATCH", "Noncanonical tool output") from exc
+                response = strict_json_loads(output, max_bytes=len(output))
+                schema_hash = enforce_schema_latch(
+                    response, strict_json_loads(schema_json), expected_schema_sha256
+                )
+            except SubcentError as exc:
+                if exc.code == "E_SSRF_BLOCKED":
+                    self.record_ssrf_block()
+                exc.settlement_skipped = True
+                raise
+
+            settle_res = backend.settle(payment_payload, requirements)
+            if not settle_res.success or not settle_res.transaction:
+                raise SubcentError("E_X402_INVALID", "x402 facilitator failed to settle payment")
+
+            settlement_ref_sha256 = compute_settlement_ref_sha256(settle_res.transaction)
+            with self._transaction() as db:
+                dup = db.execute(
+                    "SELECT payment_id FROM x402_payments WHERE payment_id=?",
+                    (payment_id,),
+                ).fetchone()
+                if dup is not None:
+                    _bump(db, "replays_blocked")
+                    race_rejected: SubcentError | None = SubcentError(
+                        "E_X402_REPLAY", "x402 payment authorization already redeemed"
+                    )
+                else:
+                    race_rejected = None
+                    public = {
+                        "unit": "USD_MICRO",
+                        "custody_held_micro": 0,
+                        "leaked_micro": 0,
+                        "endpoint": endpoint,
+                        "tool_name": tool_name,
+                        "rail": "x402",
+                        "protocol": "x402_base",
+                        "transport": transport,
+                        "payment_rail": backend.payment_rail,
+                        "network": backend.network,
+                        "asset": backend.asset,
+                        "scheme": requirements["scheme"],
+                        "settlement_mode": settle_res.settlement_mode,
+                        "facilitator": backend.provider_name,
+                        "payment_id": payment_id,
+                        "payer_sha256": payer_sha256,
+                        "settlement_ref_sha256": settlement_ref_sha256,
+                        "action_ref": action_ref,
+                        "amount_micro": amount_micro,
+                        "input_sha256": _sha(args_json),
+                        "output_sha256": _sha(output),
+                        "schema_sha256": schema_hash,
+                        "created_at": now,
+                    }
+                    receipt = build_receipt(X402_RECEIPT_SCHEMA, public, self.server_kp)
+                    fragment = receipt["proof_fragment"]
+                    response_json = output.decode("utf-8")
+                    db.execute(
+                        """INSERT INTO x402_payments(
+                           payment_id,payer_sha256,network,asset,scheme,settlement_mode,facilitator,
+                           payment_rail,endpoint,tool_name,transport,amount_micro,action_ref,tab_id,
+                           schema_sha256,input_sha256,output_sha256,settlement_ref_sha256,
+                           receipt_fragment,response_json,created_at)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            payment_id, payer_sha256, backend.network, backend.asset,
+                            requirements["scheme"], settle_res.settlement_mode, backend.provider_name,
+                            backend.payment_rail, endpoint, tool_name, transport, amount_micro,
+                            action_ref, scope_id, schema_hash, public["input_sha256"],
+                            public["output_sha256"], settlement_ref_sha256, fragment, response_json, now,
+                        ),
+                    )
+                    db.execute(
+                        """INSERT INTO x402_idempotency(
+                           payer_sha256,action_ref,prior_payment_id,endpoint,amount_micro,
+                           receipt_fragment,response_json,created_at)
+                           VALUES(?,?,?,?,?,?,?,?)""",
+                        (
+                            payer_sha256, action_ref, payment_id, endpoint, amount_micro,
+                            fragment, response_json, now,
+                        ),
+                    )
+                    if scope_id is not None:
+                        db.execute(
+                            """INSERT INTO x402_spend_caps(payer_sha256,scope_id,cap_micro,spent_micro,updated_at)
+                               VALUES(?,?,?,?,?)
+                               ON CONFLICT(payer_sha256,scope_id) DO UPDATE SET
+                               spent_micro=spent_micro+excluded.spent_micro, updated_at=excluded.updated_at""",
+                            (payer_sha256, scope_id, effective_cap, amount_micro, now),
+                        )
+                    _bump(db, "gross_micro_calls")
+                    _bump(db, "gross_volume_micro", amount_micro)
+                    _bump(db, "endpoint:" + endpoint)
+                    _bump(db, "protocol:x402_base")
+                    _save_latest(db, "call", receipt, now)
+                    result = {
+                        "ok": True,
+                        "unit": "USD_MICRO",
+                        "custody_held_micro": 0,
+                        "leaked_micro": 0,
+                        "response": response,
+                        "receipt": receipt,
+                        "amount_micro": amount_micro,
+                        "payment_rail": backend.payment_rail,
+                        "payment_id": payment_id,
+                        "network": backend.network,
+                        "asset": backend.asset,
+                        "scheme": requirements["scheme"],
+                        "settlement_mode": settle_res.settlement_mode,
+                        "facilitator": backend.provider_name,
+                        "transaction": settle_res.transaction,
+                        "payer": settle_res.payer,
+                        "action_ref": action_ref,
+                        "proof_fragment": fragment,
+                        "verify_url": receipt["verify_url"],
+                    }
+            if race_rejected is not None:
+                raise race_rejected
+            return result
+
     def record_ssrf_block(self):
         with self._transaction() as db:
             _bump(db, "ssrf_blocked")
@@ -840,7 +1128,7 @@ class ClearingLedger:
                 "bundle": _load_stored(row["bundle_json"]),
             }
 
-    def get_stats(self) -> dict:
+    def get_stats(self, *, active_x402_rails: Iterable[str] = ()) -> dict:
         with self._transaction(read=True) as db:
             counters = dict(db.execute("SELECT name,value FROM counters"))
             opened = db.execute("SELECT COUNT(*) FROM tabs WHERE status='OPEN'").fetchone()[0]
@@ -856,11 +1144,17 @@ class ClearingLedger:
                    FROM l402_payments WHERE status='SETTLED'
                    GROUP BY payment_rail"""
             ).fetchall()
+            x402_rows = db.execute(
+                """SELECT payment_rail, COUNT(*) AS cnt, COALESCE(SUM(amount_micro), 0) AS vol
+                   FROM x402_payments
+                   GROUP BY payment_rail"""
+            ).fetchall()
         gross = counters.get("gross_micro_calls", 0)
         settled = counters.get("tabs_settled", 0)
         batched = counters.get("calls_batched_total", 0)
         l402_calls = counters.get("protocol:l402", 0)
-        tickets = opened + settled + l402_calls
+        x402_base_calls = counters.get("protocol:x402_base", 0)
+        tickets = opened + settled + l402_calls + x402_base_calls
         fees = fee_metrics(gross, tickets)
 
         calls_by_payment_rail = {
@@ -869,8 +1163,12 @@ class ClearingLedger:
             "l402-mock": 0,
             "x402-testnet": 0,
         }
+        for rail_name in active_x402_rails:
+            if rail_name in X402_FACILITATOR_PAYMENT_RAILS:
+                calls_by_payment_rail.setdefault(rail_name, 0)
         bench_calls = bench_vol = bench_sats = bench_pubkeys = 0
         ext_calls = ext_vol = ext_sats = ext_pubkeys = 0
+        usdc_mainnet_micro = 0
         for row in tab_rows:
             cnt = int(row["cnt"])
             vol = int(row["vol"])
@@ -897,6 +1195,18 @@ class ClearingLedger:
             else:
                 bench_calls += cnt
                 bench_vol += vol
+        for row in x402_rows:
+            rail = row["payment_rail"]
+            cnt = int(row["cnt"])
+            vol = int(row["vol"])
+            calls_by_payment_rail[rail] = calls_by_payment_rail.get(rail, 0) + cnt
+            if rail == "x402-base-mainnet":
+                ext_calls += cnt
+                ext_vol += vol
+                usdc_mainnet_micro += vol
+            else:
+                bench_calls += cnt
+                bench_vol += vol
 
         return {
             "ok": True, "unit": "USD_MICRO", "custody_held_micro": 0, "leaked_micro": 0,
@@ -906,6 +1216,7 @@ class ClearingLedger:
             "calls_by_protocol": {k: counters["protocol:" + k] for k in PROTOCOLS if "protocol:" + k in counters},
             "calls_by_payment_rail": calls_by_payment_rail,
             "sats_settled_mainnet": ext_sats,
+            "usdc_settled_base_mainnet_micro": usdc_mainnet_micro,
             "hold_invoices_cancelled_on_fault": counters.get("hold_invoices_cancelled_on_fault", 0),
             "benchmark_ring": {
                 "calls": bench_calls,

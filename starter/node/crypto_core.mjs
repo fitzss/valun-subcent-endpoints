@@ -316,14 +316,16 @@ export function advanceSeenMask(hwm,mask,seq,seqMax=2048) {
 
 export const prices = Object.freeze({'/v1/extract':3000,'/v1/verify-domain':4000,'/v1/audit-diff':8000})
 export const CALL = 'valun-subcent-call-receipt/1', L402 = 'valun-subcent-l402-receipt/1'
+export const X402 = 'valun-subcent-x402-receipt/1'
 export const SETTLEMENT = 'valun-subcent-tab-settlement/1'
 export const TELEMETRY = 'valun-subcent-telemetry-receipt/1'
 const VOUCHER = 'valun-subcent-voucher/1'
 const tabRails = ['x402','mpp','valun_tab','mcp']
 const rails = [...tabRails,'l402']
-const protocols = ['http','http402','rest',...rails]
-const paymentRails = ['l402-mainnet','l402-testnet','l402-mock','x402-testnet']
+const protocols = ['http','http402','rest',...rails,'x402_base']
 const l402PaymentRails = ['l402-mainnet','l402-testnet','l402-mock']
+const x402PaymentRails = ['x402-base-mainnet','x402-base-sepolia','x402-mock']
+const paymentRails = [...l402PaymentRails,...x402PaymentRails,'x402-testnet']
 const matches = (v,re) => typeof v === 'string' && re.test(v)
 const digest = v => matches(v,/^[0-9a-f]{64}$/)
 const key = v => matches(v,/^0[23][0-9a-f]{64}$/)
@@ -404,13 +406,13 @@ function checkTelemetry(p) {
     }
     bundleCheck(total === n)
   }
-  const l402Calls = p.calls_by_protocol.l402 ?? 0
-  const tabCalls = n - l402Calls
+  const directCalls = (p.calls_by_protocol.l402 ?? 0) + (p.calls_by_protocol.x402_base ?? 0)
+  const tabCalls = n - directCalls
   bundleCheck(tabCalls >= 0 && p.gross_volume_micro === volume && s <= b && b <= Math.min(tabCalls,s*1000000) &&
     o <= tabCalls-b && tabCalls-b <= o*1000000)
-  bundleCheck(p.batch_compression === b+' -> '+s && p.effective_settlement_tickets === o+s+l402Calls &&
+  bundleCheck(p.batch_compression === b+' -> '+s && p.effective_settlement_tickets === o+s+directCalls &&
     p.valun_per_call_fee_micro === 0)
-  checkFees(p,n,o+s+l402Calls)
+  checkFees(p,n,o+s+directCalls)
   bundleCheck(p.card_30c_floor_micro === p.gross_card_30c_floor_avoided_micro &&
     p.mpp_50c_floor_micro === p.gross_mpp_50c_floor_avoided_micro)
 }
@@ -427,10 +429,25 @@ function checkL402(p) {
     bundleCheck(p.amount_micro === prices[p.endpoint] && p.tool_name === p.endpoint.slice(4).replaceAll('-','_'))
   }
 }
+const x402Hashes = ['payment_id','payer_sha256','settlement_ref_sha256','action_ref','input_sha256','output_sha256','schema_sha256']
+function checkX402(p) {
+  bundleCheck(fields(p,[...common,...x402Hashes,'endpoint','tool_name','rail','protocol','transport',
+    'payment_rail','network','asset','scheme','settlement_mode','facilitator','amount_micro','created_at']))
+  bundleCheck(x402Hashes.every(k=>digest(p[k])))
+  bundleCheck(p.rail === 'x402' && p.protocol === 'x402_base' && ['http','mcp'].includes(p.transport))
+  bundleCheck(x402PaymentRails.includes(p.payment_rail) && matches(p.network,/^eip155:[1-9][0-9]{0,12}$/))
+  bundleCheck(matches(p.asset,/^0x[0-9a-fA-F]{40}$/) && ['batch-settlement','exact'].includes(p.scheme))
+  bundleCheck(['batched','exact'].includes(p.settlement_mode) && ['cdp','circle_gateway','http','mock'].includes(p.facilitator))
+  bundleCheck(uint(p.amount_micro) && p.amount_micro > 0 && uint(p.created_at) && route(p.endpoint,p.tool_name))
+  if (prices[p.endpoint]) {
+    bundleCheck(p.amount_micro === prices[p.endpoint] && p.tool_name === p.endpoint.slice(4).replaceAll('-','_'))
+  }
+}
 function checkPayload(schema,p) {
   bundleCheck(object(p) && p.unit === 'USD_MICRO' && p.custody_held_micro === 0 && p.leaked_micro === 0)
   if (schema === TELEMETRY) return checkTelemetry(p)
   if (schema === L402) return checkL402(p)
+  if (schema === X402) return checkX402(p)
   const {calls_count:n,total_micro:t,tab_cap_micro:cap,amount_micro:a,endpoint:path} = p
   bundleCheck([n,t,cap].every(uint) && n >= 1 && n <= 1000000 && n <= t && t <= cap && digest(p.tab_id_sha256))
   if (schema === SETTLEMENT) {

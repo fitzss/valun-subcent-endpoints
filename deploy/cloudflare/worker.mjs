@@ -15,7 +15,7 @@ const blocked = v => typeof v === 'string' && /mainnet|^eip155:0*1$|^bip122:0000
 const json = (body,status=200,headers={}) => Response.json(body,{status,headers})
 const error = (error_code,status) => json({ok:false,error_code,...zero},status)
 const forwarded = ['accept','content-type','mcp-protocol-version','idempotency-key','payment-signature',
-  'x-payment-protocol','x-valun-rail','x-valun-idempotency-key',
+  'x-payment-protocol','x-valun-rail','x-valun-idempotency-key','x-valun-tab-cap-micro',
   'authorization','x-mpp-session-id','x-valun-tab-id','x-valun-seq','x-valun-voucher','x-valun-schema-sha256']
 
 function secure(response) {
@@ -24,7 +24,7 @@ function secure(response) {
       (headers.has('www-authenticate') || headers.has('x-mpp-challenge')))
     return secure(error('E_HTTP402_INVALID',502))
   for (const [k] of [...headers]) {
-    if (!/^(content-type|content-language|www-authenticate|payment-required|payment-response|payment-receipt|mcp-protocol-version|x-mpp-challenge|x-valun-(proof|verify-url|tab-id|seq|amount-micro|amount-sats|cumulative-micro|schema-sha256|receipt|payment-rail|payment-hash|preimage|hold-invoice|hold-cancelled))$/i.test(k))
+    if (!/^(content-type|content-language|www-authenticate|payment-required|payment-response|payment-receipt|mcp-protocol-version|x-mpp-challenge|x-valun-(proof|verify-url|tab-id|seq|amount-micro|amount-sats|cumulative-micro|schema-sha256|receipt|payment-rail|payment-hash|payment-id|network|preimage|hold-invoice|hold-cancelled|settlement-skipped))$/i.test(k))
       headers.delete(k)
   }
   headers.set('X-Content-Type-Options','nosniff')
@@ -114,14 +114,16 @@ async function route(req,env,send) {
   const get = req.method === 'GET', mcp = path === '/mcp', settle = path === '/v1/tabs/settle'
   const common = {ok:true,...zero,network,unit:'USD_MICRO',api_keys_required:false,edge:true}
   let body
+  const baseFacilitator = Boolean(env.VALUN_X402_FACILITATOR) || network === 'eip155:8453' || network === 'eip155:84532'
   if (get) {
     if (path === '/healthz') return json(common)
-    if (path === '/.well-known/x402') return json({...common,x402Version:2,schemes:['valun-netted','exact'],
+    if (path === '/.well-known/x402' && !baseFacilitator) return json({...common,x402Version:2,schemes:['valun-netted','exact'],
       maxBatchMicro:500000,resources:tools.map(t=>({url:url.origin+t.path,method:'POST',name:t.name,...t.annotations}))})
     if (!['/','/strip','/stats','/receipt/latest','/skill.md'].includes(path) && !path.startsWith('/.well-known/'))
       return error('E_NOT_FOUND',404)
   } else {
     if (req.method !== 'POST') return error('E_METHOD_NOT_ALLOWED',405)
+    if (h.has('x-payment')) return error('E_HTTP402_INVALID',400)
     const canonical = path.replace(/^\/v1\/(?:mpp|x402|l402)\//,'/v1/')
     let tool = tools.find(t=>t.path === canonical)
     if (!tool && !mcp && !settle) return error('E_NOT_FOUND',404)
@@ -144,7 +146,7 @@ async function route(req,env,send) {
       'x-valun-tab-id','x-valun-seq'].some(name=>h.has(name))
     const wantsL402 = path.startsWith('/v1/l402/') || h.get('x-valun-rail')?.toLowerCase() === 'l402' ||
       h.get('x-payment-protocol')?.toLowerCase() === 'l402'
-    if (tool && !hasPayment && !wantsL402 && env.EDGE_FAST_402 !== '0') {
+    if (tool && !hasPayment && !wantsL402 && !baseFacilitator && env.EDGE_FAST_402 !== '0') {
       const pin = h.get('x-valun-schema-sha256')
       if (pin !== null && pin !== tool.annotations.schema_sha256 && !(mcp && pin === tool.descriptor_sha256))
         return error('E_SCHEMA_DRIFT',409)

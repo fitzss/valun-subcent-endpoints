@@ -21,9 +21,13 @@ from .lightning_rail import (
 from .protocol import (
     MCP_PROTOCOL_VERSION, build_l402_challenge_headers, build_l402_response_headers,
     build_mpp_challenge_headers, build_payment_response_headers,
+    build_x402_base_challenge_headers, build_x402_base_response_headers,
     build_x402_challenge_header, parse_inbound_payment,
 )
 from .tools import TOOLS_BY_NAME, TOOLS_BY_PATH
+from .x402_rail import (
+    BASE_MAINNET_NETWORK, BASE_SEPOLIA_NETWORK, X402FacilitatorBackend, x402_backend_from_env,
+)
 
 _NETWORK = "valun:subcent-testnet"
 _LIMIT = 262_144
@@ -89,6 +93,7 @@ class SubcentServerApp:
                  resolver=None, connect_fn=None, dns_transport=None, tls_probe_fn=None,
                  strip_renderer=None, custom_spec=None, tab_cap_micro=DEFAULT_TAB_CAP_MICRO,
                  ln_backend: LightningBackend | None = None, btc_usd_price: int | None = None,
+                 x402_backend: X402FacilitatorBackend | None = None,
                  skill_path: str | Path | None = None):
         if type(network) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", network):
             raise _invalid()
@@ -102,6 +107,17 @@ class SubcentServerApp:
                     or parts.query or parts.fragment or not public_base_url.isprintable()):
                 raise _invalid()
         self.ledger = ledger
+        self.x402_backend = x402_backend_from_env() if x402_backend is None else x402_backend
+        if self.x402_backend is not None:
+            if network == _NETWORK:
+                network = self.x402_backend.network
+            elif network != self.x402_backend.network:
+                raise SubcentError("E_X402_CONFIG", "Server network does not match configured x402 facilitator network")
+        elif network in (BASE_MAINNET_NETWORK, BASE_SEPOLIA_NETWORK):
+            raise SubcentError(
+                "E_X402_CONFIG",
+                f"{network} requires a configured x402 facilitator and VALUN_X402_PAY_TO",
+            )
         self.network = network
         self.public_base_url = (public_base_url or "").rstrip("/")
         self.strip_renderer = strip_renderer
@@ -127,12 +143,25 @@ class SubcentServerApp:
             self.hooks = {custom_spec.name: {}}
         self.descriptors = [s.descriptor for s in self.tools.values()]
 
+    def _active_x402_rails(self) -> tuple[str, ...]:
+        return (self.x402_backend.payment_rail,) if self.x402_backend is not None else ()
+
+    def _stats(self) -> dict:
+        return self.ledger.get_stats(active_x402_rails=self._active_x402_rails())
+
     def get(self, path, *, accept=""):
         if (path in ("/", "/strip", "/stats?format=html")
                 or (path == "/stats" and accept.strip().lower() == "text/html")):
-            stats = self.ledger.get_stats()
+            stats = self._stats()
             html = (self.strip_renderer(stats) if self.strip_renderer else
-                    render_clearing_strip_html(stats, self.ledger.get_latest_receipt(), self.tools.values()))
+                    render_clearing_strip_html(
+                        stats,
+                        self.ledger.get_latest_receipt(),
+                        self.tools.values(),
+                        network=self.network,
+                        x402_rail=self.x402_backend.payment_rail if self.x402_backend is not None else None,
+                        l402_enabled=self.ln_backend is not None,
+                    ))
             return 200, html, {"Content-Security-Policy": _CSP}
         if path == "/skill.md":
             if not self.skill_path.is_file():
@@ -141,24 +170,54 @@ class SubcentServerApp:
                 "Content-Type": "text/markdown; charset=utf-8",
             }
         if path == "/stats":
-            return 200, self.ledger.get_stats(), {}
+            return 200, self._stats(), {}
         if path == "/receipt/latest":
             latest = self.ledger.get_latest_receipt()
             if not latest:
                 raise SubcentError("E_NOT_FOUND", "No receipts yet")
             return 200, latest, {}
+        x402_rail = self.x402_backend.payment_rail if self.x402_backend is not None else "x402-testnet"
         common = {"ok": True, "version": SERVER_VERSION, "network": self.network,
                   "server_pubkey_hex": self.ledger.server_pubkey_hex, "api_keys_required": False,
-                  "custody_held_micro": 0, "leaked_micro": 0, "unit": "USD_MICRO"}
+                  "custody_held_micro": 0, "leaked_micro": 0, "unit": "USD_MICRO",
+                  "x402_rail": x402_rail, "l402_enabled": self.ln_backend is not None}
         if path == "/healthz":
             return 200, common, {}
         for spec in self.tools.values():
             _check_spec(spec)
         if path == "/.well-known/mcp.json":
+            rails = [x402_rail]
+            if self.ln_backend is not None:
+                rails.append("l402")
             return 200, {**common, "protocolVersion": MCP_PROTOCOL_VERSION,
                          "url": self.public_base_url + "/mcp", "stateless": True,
-                         "tools": self.descriptors}, {}
+                         "paymentRails": rails, "tools": self.descriptors}, {}
         if path == "/.well-known/x402":
+            if self.x402_backend is not None:
+                return 200, {
+                    **common,
+                    "x402Version": 2,
+                    "asset": self.x402_backend.asset,
+                    "payTo": self.x402_backend.pay_to,
+                    "payment_rail": self.x402_backend.payment_rail,
+                    "facilitator": self.x402_backend.provider_name,
+                    "settlementMode": self.x402_backend.settlement_mode,
+                    "schemes": list(self.x402_backend.accepted_schemes),
+                    "maxBatchMicro": self.tab_cap_micro,
+                    "resources": [
+                        {
+                            "url": self.public_base_url + spec.path,
+                            "method": "POST",
+                            "name": spec.name,
+                            "network": self.x402_backend.network,
+                            "asset": self.x402_backend.asset,
+                            "payTo": self.x402_backend.pay_to,
+                            "amount": str(spec.price_micro_usd),
+                            **spec.descriptor["annotations"],
+                        }
+                        for spec in self.tools.values()
+                    ],
+                }, {}
             return 200, {**common, "x402Version": 2, "schemes": ["valun-netted", "exact"],
                          "maxBatchMicro": self.tab_cap_micro,
                          "resources": [{"url": self.public_base_url + spec.path, "method": "POST",
@@ -170,19 +229,51 @@ class SubcentServerApp:
         if rail == "l402":
             return self.challenge_l402(path, spec, ident)
         token = secrets.token_urlsafe(16)
-        headers = {"X-Valun-Schema-Sha256": spec.schema_sha256,
-                   "X-Valun-Amount-Micro": str(spec.price_micro_usd)}
         if rail == "mpp":
+            headers = {"X-Valun-Schema-Sha256": spec.schema_sha256,
+                       "X-Valun-Amount-Micro": str(spec.price_micro_usd)}
             headers.update(build_mpp_challenge_headers(
                 spec.price_micro_usd, challenge_id=token, realm="valun-subcent", method="valun",
                 intent="session", network=self.network))
+            details = {"endpoint": spec.path, "tool": spec.name, "network": self.network,
+                       "descriptor_sha256": spec.descriptor_sha256, **spec.descriptor["annotations"]}
+        elif self.x402_backend is not None:
+            accepts = self.x402_backend.build_accepts(
+                spec.price_micro_usd,
+                quote_id=token,
+                schema_sha256=spec.schema_sha256,
+                max_batch_micro=self.tab_cap_micro,
+            )
+            headers = build_x402_base_challenge_headers(
+                self.public_base_url + path,
+                spec.price_micro_usd,
+                accepts=accepts,
+                schema_sha256=spec.schema_sha256,
+                network=self.x402_backend.network,
+                payment_rail=self.x402_backend.payment_rail,
+                description=str(spec.descriptor.get("description", "")),
+            )
+            details = {
+                "endpoint": spec.path,
+                "tool": spec.name,
+                "network": self.x402_backend.network,
+                "asset": self.x402_backend.asset,
+                "pay_to": self.x402_backend.pay_to,
+                "payment_rail": self.x402_backend.payment_rail,
+                "facilitator": self.x402_backend.provider_name,
+                "settlement_mode": self.x402_backend.settlement_mode,
+                "descriptor_sha256": spec.descriptor_sha256,
+                **spec.descriptor["annotations"],
+            }
         else:
+            headers = {"X-Valun-Schema-Sha256": spec.schema_sha256,
+                       "X-Valun-Amount-Micro": str(spec.price_micro_usd)}
             headers["PAYMENT-REQUIRED"] = build_x402_challenge_header(
                 self.public_base_url + path, spec.price_micro_usd, network=self.network,
                 quote_id=token, schema_sha256=spec.schema_sha256, max_batch_micro=self.tab_cap_micro)
-        error = SubcentError("E_PAYMENT_REQUIRED", "Payment required", details={
-            "endpoint": spec.path, "tool": spec.name, "network": self.network,
-            "descriptor_sha256": spec.descriptor_sha256, **spec.descriptor["annotations"]})
+            details = {"endpoint": spec.path, "tool": spec.name, "network": self.network,
+                       "descriptor_sha256": spec.descriptor_sha256, **spec.descriptor["annotations"]}
+        error = SubcentError("E_PAYMENT_REQUIRED", "Payment required", details=details)
         return 402, _rpc_error(ident, error) if path == "/mcp" else error.as_dict(), headers
 
     def challenge_l402(self, path, spec, ident):
@@ -319,6 +410,49 @@ class SubcentServerApp:
                 }}
             return 200, response, response_headers
 
+        if protocol == "x402" and ctx.get("mode") == "facilitator":
+            if self.x402_backend is None:
+                raise SubcentError("E_X402_UNAVAILABLE", "Base x402 facilitator is not configured")
+            cap_hdr = headers.get("X-Valun-Tab-Cap-Micro")
+            effective_cap = self.tab_cap_micro
+            if cap_hdr is not None:
+                if not re.fullmatch(r"[1-9][0-9]{0,18}", cap_hdr):
+                    raise SubcentError("E_HTTP402_INVALID", "Invalid X-Valun-Tab-Cap-Micro header")
+                parsed_cap = int(cap_hdr)
+                if parsed_cap > self.tab_cap_micro:
+                    raise SubcentError("E_TAB_CAP_EXCEEDED", "Tab limit exceeded")
+                effective_cap = parsed_cap
+            result = self.ledger.execute_x402_facilitator_call(
+                payment_ctx=ctx,
+                backend=self.x402_backend,
+                execute=execute,
+                endpoint=spec.path,
+                tool_name=spec.name,
+                transport="mcp" if mcp else "http",
+                args=args,
+                schema=spec.output_schema,
+                idempotency_key=key,
+                tab_cap_micro=effective_cap,
+            )
+            response_headers = build_x402_base_response_headers(result, spec.schema_sha256)
+            response = result["response"]
+            if mcp:
+                response = {"jsonrpc": "2.0", "id": ident, "result": {
+                    "structuredContent": response, "isError": False,
+                    "content": [{"type": "text", "text": strict_jcs_bytes(response).decode()}],
+                    "_meta": {
+                        "valun_proof": result["proof_fragment"], "verify_url": result["verify_url"],
+                        "schema_sha256": spec.schema_sha256, "descriptor_sha256": spec.descriptor_sha256,
+                        "payment_rail": result["payment_rail"], "payment_id": result["payment_id"],
+                        "network": result["network"], "settlement_mode": result["settlement_mode"],
+                        "transaction": result["transaction"],
+                    },
+                }}
+            return 200, response, response_headers
+
+        if self.x402_backend is not None:
+            raise SubcentError("E_VOUCHER_INVALID", "Testnet vouchers are disabled while Base x402 facilitator is active")
+
         voucher = ctx["voucher"]
         self.check_terms(voucher)
         if voucher.get("rail") != protocol and not (mcp and voucher.get("rail") == "mcp"):
@@ -413,7 +547,8 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _invalid()
             size = self._body_size()
             for name in ("MCP-Protocol-Version", "X-Valun-Schema-Sha256", "Idempotency-Key",
-                         "X-Valun-Idempotency-Key", "X-Payment-Protocol", "X-Valun-Rail"):
+                         "X-Valun-Idempotency-Key", "X-Payment-Protocol", "X-Valun-Rail",
+                         "X-Valun-Tab-Cap-Micro", "Payment-Signature", "X-Payment"):
                 if len(self.headers.get_all(name, [])) > 1:
                     raise _invalid()
             if path == "/stats?format=html" and self.command == "GET":
@@ -439,7 +574,11 @@ class _Handler(BaseHTTPRequestHandler):
                 code = {"E_JSON_FORMAT": -32700, "E_INVALID_INPUT": -32602,
                         "E_MCP_ERROR": -32600}.get(error.code, -32000)
                 data = _rpc_error(ident, error, getattr(error, "rpc_code", code))
-            err_headers = {"X-Valun-Hold-Cancelled": "1"} if getattr(error, "hold_cancelled", False) else {}
+            err_headers = {}
+            if getattr(error, "hold_cancelled", False):
+                err_headers["X-Valun-Hold-Cancelled"] = "1"
+            if getattr(error, "settlement_skipped", False):
+                err_headers["X-Valun-Settlement-Skipped"] = "1"
             response = error.http_status, data, err_headers
         except (TimeoutError, ConnectionError):
             response = 408, _invalid().as_dict(), {}

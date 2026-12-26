@@ -6,11 +6,16 @@ from collections.abc import Mapping
 
 from .errors import SubcentError
 from .jcs_strict import MAX_INT, is_digest, strict_jcs_bytes, strict_json_loads
+from .x402_rail import (
+    VALID_X402_SCHEMES,
+    validate_x402_evm_authorization,
+    validate_x402_signature_hex,
+)
 
 MCP_PROTOCOL_VERSION = "2026-07-28"
 _PAYMENT_HEADERS = {
     "payment-signature", "authorization", "x-mpp-session-id",
-    "x-valun-voucher", "x-valun-tab-id", "x-valun-seq",
+    "x-valun-voucher", "x-valun-tab-id", "x-valun-seq", "x-payment",
 }
 
 
@@ -62,6 +67,30 @@ def build_x402_challenge_header(url, amount_micro, *, network, quote_id, schema_
     }
     return _encode({"x402Version": 2, "resource": {"url": url},
                     "accepts": [{"scheme": s, **offer} for s in ("valun-netted", "exact")]})
+
+
+def build_x402_base_challenge_headers(
+    url: str,
+    amount_micro: int,
+    *,
+    accepts: list[dict],
+    schema_sha256: str,
+    network: str,
+    payment_rail: str,
+    description: str = "",
+) -> dict[str, str]:
+    _check(is_digest(schema_sha256) and type(url) is str and bool(url))
+    _check(type(accepts) is list and bool(accepts))
+    resource = {"url": url, "mimeType": "application/json"}
+    if description:
+        resource["description"] = description
+    return {
+        "PAYMENT-REQUIRED": _encode({"x402Version": 2, "resource": resource, "accepts": accepts}),
+        "X-Valun-Schema-Sha256": schema_sha256,
+        "X-Valun-Amount-Micro": str(_positive(amount_micro)),
+        "X-Valun-Payment-Rail": _identifier(payment_rail),
+        "X-Valun-Network": _identifier(network),
+    }
 
 
 def build_mpp_challenge_headers(amount_micro, *, challenge_id, realm, method, intent,
@@ -124,12 +153,68 @@ def _binding(voucher, tab_id, seq):
     return {"voucher": voucher, "tab_id": tab_id, "seq": seq}
 
 
+def _x402_facilitator(data):
+    accepted = data.get("accepted")
+    payload = data.get("payload")
+    _check(type(accepted) is dict and type(payload) is dict)
+    scheme = accepted.get("scheme")
+    network = accepted.get("network")
+    asset = accepted.get("asset")
+    amount = accepted.get("amount")
+    pay_to = accepted.get("payTo")
+    _check(type(scheme) is str and scheme in VALID_X402_SCHEMES)
+    _check(type(network) is str and re.fullmatch(r"eip155:[1-9][0-9]{0,12}", network) is not None)
+    _check(type(asset) is str and re.fullmatch(r"0x[0-9a-fA-F]{40}", asset) is not None)
+    _check(type(pay_to) is str and re.fullmatch(r"0x[0-9a-fA-F]{40}", pay_to) is not None)
+    _check(type(amount) is str and re.fullmatch(r"[1-9][0-9]{0,18}", amount) is not None)
+    for top_key, expected in (("scheme", scheme), ("network", network)):
+        if top_key in data:
+            _check(data[top_key] == expected)
+    signature = validate_x402_signature_hex(payload.get("signature"))
+    authorization = validate_x402_evm_authorization(payload.get("authorization"))
+    _check(authorization["to"].lower() == pay_to.lower() and authorization["value"] == amount)
+    extra = accepted.get("extra")
+    tab_id = None
+    max_batch_micro = None
+    schema_pin = None
+    if extra is not None:
+        _check(type(extra) is dict)
+        if "tabId" in extra:
+            tab_id = extra["tabId"]
+            _check(type(tab_id) is str and re.fullmatch(r"[ -~]{1,128}", tab_id) and tab_id == tab_id.strip())
+        if "maxBatchMicro" in extra:
+            max_batch_micro = _positive(extra["maxBatchMicro"])
+        if "schemaSha256" in extra:
+            schema_pin = extra["schemaSha256"]
+            _check(is_digest(schema_pin))
+    return {
+        "protocol": "x402",
+        "mode": "facilitator",
+        "payment_payload": data,
+        "accepted": accepted,
+        "scheme": scheme,
+        "network": network,
+        "asset": asset,
+        "pay_to": pay_to,
+        "amount": amount,
+        "payer": authorization["from"],
+        "nonce": authorization["nonce"],
+        "authorization": authorization,
+        "signature": signature,
+        "tab_id": tab_id,
+        "max_batch_micro": max_batch_micro,
+        "schema_sha256": schema_pin,
+    }
+
+
 def _x402(data):
     _check(type(data.get("x402Version")) is int and data["x402Version"] == 2)
     parts = _objects(data, "payload", "accepted", "extra")
     for part in parts[1:]:
         parts.extend(_objects(part, "extra")[1:])
-    voucher = _one(parts, "voucher")
+    voucher = _one(parts, "voucher", required=False)
+    if voucher is None:
+        return _x402_facilitator(data)
     ctx = _binding(voucher, _one(parts, "tabId", "tab_id"), _one(parts, "seq"))
     scheme = _one(parts, "scheme")
     network = _identifier(_one(parts, "network"))
@@ -139,7 +224,7 @@ def _x402(data):
                            ("schemaSha256", voucher.get("expected_schema_sha256"))):
         value = _one(parts, name, required=False)
         _check(value is None or value == expected)
-    return {**ctx, "protocol": "x402", "scheme": scheme, "network": network, "quote_id": quote}
+    return {**ctx, "protocol": "x402", "mode": "voucher", "scheme": scheme, "network": network, "quote_id": quote}
 
 
 def _mpp(data):
@@ -166,9 +251,23 @@ def parse_inbound_payment(headers: Mapping[str, str]) -> dict | None:
             h[name] = value
     if not h:
         return None
+    if "x-payment" in h:
+        raise SubcentError(
+            "E_HTTP402_INVALID",
+            "Legacy x402 V1 X-PAYMENT header is unsupported; use x402 V2 PAYMENT-SIGNATURE",
+        )
     _check(sum(k in h for k in ("payment-signature", "authorization", "x-valun-voucher")) == 1)
     if "payment-signature" in h:
         ctx = _x402(_decode(h["payment-signature"]))
+        if ctx.get("mode") == "facilitator":
+            _check("x-valun-seq" not in h and "x-mpp-session-id" not in h)
+            if "x-valun-tab-id" in h:
+                hdr_tab = h["x-valun-tab-id"]
+                _check(re.fullmatch(r"[ -~]{1,128}", hdr_tab) is not None and hdr_tab == hdr_tab.strip())
+                if ctx["tab_id"] is not None:
+                    _check(ctx["tab_id"] == hdr_tab)
+                ctx["tab_id"] = hdr_tab
+            return ctx
     elif "authorization" in h:
         scheme, sep, token = h["authorization"].partition(" ")
         _check(bool(sep) and bool(token))
@@ -235,4 +334,30 @@ def build_l402_response_headers(receipt_info: Mapping, schema_sha256: str) -> di
     }
     if receipt_info.get("preimage_hex"):
         headers["X-Valun-Preimage"] = receipt_info["preimage_hex"]
+    return headers
+
+
+def build_x402_base_response_headers(receipt_info: Mapping, schema_sha256: str) -> dict[str, str]:
+    proof = receipt_info["proof_fragment"]
+    payment_response = {
+        "x402Version": 2,
+        "success": True,
+        "transaction": receipt_info["transaction"],
+        "network": receipt_info["network"],
+        "payer": receipt_info["payer"],
+        "scheme": receipt_info["scheme"],
+        "settlement_mode": receipt_info["settlement_mode"],
+        "proof_fragment": proof,
+    }
+    headers = {
+        "PAYMENT-RESPONSE": _encode(payment_response),
+        "X-Valun-Schema-Sha256": schema_sha256,
+        "X-Valun-Proof": proof,
+        "X-Valun-Verify-Url": receipt_info["verify_url"],
+        "X-Valun-Payment-Rail": receipt_info["payment_rail"],
+        "X-Valun-Payment-Id": receipt_info["payment_id"],
+        "X-Valun-Network": receipt_info["network"],
+        "X-Valun-Amount-Micro": str(receipt_info["amount_micro"]),
+        "X-Valun-Custody-Micro": "0",
+    }
     return headers

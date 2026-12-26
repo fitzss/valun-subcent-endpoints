@@ -1,8 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.fitzss/valun-subcent-endpoints",
-  "description": "Zero-custody sub-cent MCP tools ($0.003-$0.008) with offline receipts and no API keys.",
-  "version": "0.1.0",
+  "title": "Valun Sub-Cent Endpoints",
+  "description": "Zero-API-key $0.003-$0.008 MCP tools: L402 + x402 Base USDC, spend cage & #proof=v1z. receipts.",
+  "version": "0.2.0",
   "repository": {
     "url": "https://github.com/fitzss/valun-subcent-endpoints",
     "source": "github"

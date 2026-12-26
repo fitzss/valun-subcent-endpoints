@@ -1,0 +1,72 @@
+{
+  "name": "Valun Sub-Cent Endpoints",
+  "registryId": "io.github.fitzss/valun-subcent-endpoints",
+  "alternateDomainRegistryId": "tech.valun/subcent-endpoints",
+  "version": "0.2.0",
+  "repositoryUrl": "https://github.com/fitzss/valun-subcent-endpoints",
+  "websiteUrl": "https://valun.tech",
+  "remoteMcpUrl": "https://valun-subcent-endpoints.fly.dev/mcp",
+  "transport": "streamable-http",
+  "mcpProtocolVersion": "2026-07-28",
+  "stateless": true,
+  "apiKeysRequired": false,
+  "custodyHeldMicro": 0,
+  "skillUrl": "https://valun-subcent-endpoints.fly.dev/skill.md",
+  "statsUrl": "https://valun-subcent-endpoints.fly.dev/stats",
+  "wellKnownMcpUrl": "https://valun-subcent-endpoints.fly.dev/.well-known/mcp.json",
+  "wellKnownX402Url": "https://valun-subcent-endpoints.fly.dev/.well-known/x402",
+  "shortDescription": "Zero-API-key $0.003-$0.008 MCP tools: L402 + x402 Base USDC, spend cage & #proof=v1z. receipts.",
+  "paymentRails": [
+    {
+      "rail": "x402-base-mainnet",
+      "protocol": "x402-v2",
+      "network": "eip155:8453",
+      "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "settlementMode": "batched",
+      "facilitators": ["cdp", "circle_gateway"]
+    },
+    {
+      "rail": "l402-mainnet",
+      "protocol": "l402",
+      "network": "bitcoin-lightning",
+      "headerOverride": "X-Valun-Rail: l402"
+    }
+  ],
+  "tools": [
+    {
+      "name": "extract",
+      "route": "/v1/extract",
+      "priceUsd": "$0.003",
+      "priceMicroUsd": 3000,
+      "schemaSha256": "ac7d48244dab640d63348614148f89cb23cab974c8a47295c9e8235dad1a4caf"
+    },
+    {
+      "name": "verify_domain",
+      "route": "/v1/verify-domain",
+      "priceUsd": "$0.004",
+      "priceMicroUsd": 4000,
+      "schemaSha256": "0dc05e075e7619b41f405d68fc408d42fab7d25a748c0a6b8b624ef7a646acf5"
+    },
+    {
+      "name": "audit_diff",
+      "route": "/v1/audit-diff",
+      "priceUsd": "$0.008",
+      "priceMicroUsd": 8000,
+      "schemaSha256": "2a6f70242e22c6058e00ea6606b4dc7ee72d7f1c006a323b336177c12852836a"
+    }
+  ],
+  "guarantees": [
+    "zero-api-keys",
+    "valun-meta-spend-cage",
+    "retry-loop-kill-409-zero-spend",
+    "schema-sha256-pin-fail-closed-422-zero-leak",
+    "offline-proof-v1z-zero-rpc"
+  ],
+  "directories": {
+    "officialMcpRegistry": "server.json",
+    "glama": "glama.json",
+    "smithery": "smithery.yaml",
+    "mcpSo": "docs/mcp-directory-packets/mcp-so.md",
+    "pulseMcp": "docs/mcp-directory-packets/pulsemcp.md"
+  }
+}

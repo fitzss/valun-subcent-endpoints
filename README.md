@@ -19,6 +19,8 @@ Use Python 3.12+ in `.venv` and Node 24. The sole Python runtime dependency is `
 .\.venv\Scripts\python.exe -B -m server.app --db :memory:
 ```
 
+For a new worktree or a repeat setup with uv, use `uv sync --locked --inexact --extra dev` from the root. It creates or updates the local `.venv` from `uv.lock` and keeps unrelated packages. Add `--group parallel` for optional pytest-xdist workers. Once the cache is warm, add `--offline` to require a fully local setup. If an artifact is missing, repeat without `--offline`. Run the server as a module as above. After changing dependency declarations, run `uv lock` and review the lockfile diff.
+
 Open [the clearing strip](http://127.0.0.1:8080/) or inspect the first offer from a second PowerShell window.
 
 ```powershell

@@ -97,6 +97,14 @@ Public receipts use hashes for tab IDs, inputs and outputs. They exclude raw arg
 
 Run from the repository root. Both suites use loopback HTTP with fixture DNS, TLS and HTML. The Node suite launches the Python origin and checks proofs in both directions.
 
+For shorter logs, run pytest with `-q`. Add `--collect-only` to list test IDs without running the tests.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -q
+```
+
+For the full verification sequence with verbose pytest output, run the following commands.
+
 ```powershell
 .\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v
 node --test tests/test_node_e2e.mjs

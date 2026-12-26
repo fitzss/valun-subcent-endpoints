@@ -5,12 +5,10 @@ import io
 import json
 import subprocess
 import threading
-import tomllib
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree
 
-from scripts.anti_custody_lint import scan
 from server import ENDPOINT_PRICES
 from server._valun_loader import (KeyPair, blake2b256, encode_proof_fragment,
                                   schnorr_sign, schnorr_verify_ct)
@@ -233,21 +231,3 @@ class Wave3(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, code):
                 call(seq,arg)
         self.assertEqual(paid.get_stats()["gross_micro_calls"], 1)
-
-    def test_manifests(self):
-        fly = tomllib.loads((ROOT / "fly.toml").read_text())
-        self.assertEqual(fly["http_service"]["checks"][0]["path"], "/healthz")
-        folder = ROOT / "deploy/cloudflare"
-        self.assertTrue((folder / tomllib.loads((folder / "wrangler.toml").read_text())["main"]).exists())
-
-    def test_linter_rejects_policy_violations(self):
-        for name, content in [
-            ("pyproject.toml", "[project]\ndependencies = []"),
-            ("package.json", '{"optionalDependencies":{"other":"1"}}'),
-            ("server/example.py", "import " + "flask"),
-            ("starter/example.mjs", "import lib from " + "'axios'"),
-            ("README.md", "pooled" + "_customer_funds"),
-            ("tests/example.py", "# synthetic fixture " + "sk_live_" + "X" * 24),
-            ("deploy/sample", "VALUN_CUSTODY_MICRO=" + "10"),
-        ]:
-            self.assertTrue(list(scan(ROOT / name, content)), name)

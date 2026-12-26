@@ -153,6 +153,17 @@ def _normalize(text):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
+def _plain_prefix(text, limit):
+    # Allow for whitespace folding. Skip the extra pass on short inputs.
+    if len(text) > 4 * limit:
+        prefix = _normalize(text[:limit + limit // 4])
+        # An unfinished fence delimiter can still change the last line's
+        # indentation. Otherwise only trailing whitespace can change.
+        if len(prefix) > limit and not prefix.endswith("`"):
+            return prefix
+    return _normalize(text)
+
+
 def extract(args: dict, *, resolver=None, connect_fn=None) -> dict:
     from . import EXTRACT_OUTPUT_SCHEMA, EXTRACT_SCHEMA_SHA256
 
@@ -178,7 +189,7 @@ def extract(args: dict, *, resolver=None, connect_fn=None) -> dict:
         if re.search(r"[\x00-\x08\x0b\x0e-\x1f\x7f]", text):
             raise _failed()
         if mime == "text/plain":
-            content = _normalize(text)
+            content = _plain_prefix(text, limit)
         else:
             parser.feed(text)
             parser.close()

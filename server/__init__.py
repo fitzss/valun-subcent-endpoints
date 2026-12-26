@@ -8,7 +8,7 @@ ENDPOINT_PRICES = {
     "/v1/verify-domain": 4000,
     "/v1/audit-diff": 8000,
 }
-TOOL_PRICES = {"extract": 3000, "verify_domain": 4000, "audit_diff": 8000}
+TOOL_PRICES = {path.removeprefix("/v1/").replace("-", "_"): price for path, price in ENDPOINT_PRICES.items()}
 DEFAULT_SEQ_MAX = 2048
 DEFAULT_TAB_CAP_MICRO = 500_000
 SERVER_VERSION = "0.1.0"

@@ -99,14 +99,14 @@ Run from the repository root. Both suites use loopback HTTP with fixture DNS, TL
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v
-node --test tests/test_node_e2e.mjs
+node --test --test-isolation=none tests/test_node_e2e.mjs
 .\.venv\Scripts\python.exe -B scripts/smoke_e2e.py
 .\.venv\Scripts\python.exe -B scripts/anti_custody_lint.py
 .\.venv\Scripts\python.exe -B starter/python/example_5line.py --demo
 node starter/node/example_5line.mjs --demo
 ```
 
-If Windows blocks the test runner's child process with `spawn EPERM`, use `node --test --test-isolation=none tests/test_node_e2e.mjs`. The Python fixture still runs separately.
+The Node command matches `npm test` on Node 24. It runs the single test file in the runner process and still launches the Python fixture separately. For process isolation, use `node --test tests/test_node_e2e.mjs`.
 
 ## Deploy the testnet service
 

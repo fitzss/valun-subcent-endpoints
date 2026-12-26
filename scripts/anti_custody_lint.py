@@ -6,6 +6,7 @@ import re
 import stat
 import sys
 import tomllib
+from collections import deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,11 +45,17 @@ def sources(path):
 
 def packages(path, text):
     if path.suffix.lower() == ".py":
-        for node in ast.walk(ast.parse(text)):
+        # Imports are statements. Walk every suite in breadth-first order, but
+        # skip expression descendants. MODULE still scans the full source text.
+        pending = deque([ast.parse(text)])
+        while pending:
+            node = pending.popleft()
             if isinstance(node, ast.Import):
                 yield from (alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 yield node.module or ""
+            elif not isinstance(node, ast.expr):
+                pending.extend(ast.iter_child_nodes(node))
     elif path.suffix.lower() in (".md", ".txt"):
         yield from re.findall(r"(?m)^\s*(?:from|import)\s+([\w.]+)", text)
     yield from MODULE.findall(text)

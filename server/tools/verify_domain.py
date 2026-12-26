@@ -9,6 +9,8 @@ import socket
 import ssl
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 from typing import Any
 
 from .. import ssrf
@@ -16,6 +18,8 @@ from .._valun_loader import normalize_domain
 from ..errors import SubcentError
 from ..jcs_strict import enforce_schema_latch
 
+# At most four batches add four DNS workers each. Busy callers keep their serial path.
+_DNS_BATCHES = BoundedSemaphore(4)
 _TYPES = (1, 28, 15, 16)
 _HEADER = struct.Struct("!6H")
 _RR = struct.Struct("!HHIH")
@@ -207,6 +211,21 @@ def _lookup(name, kind, timeout, transport):
     raise _failed()
 
 
+def _domain_records(domain, timeout, transport):
+    queries = ((domain, 1), (domain, 28), (domain, 15), (domain, 16), ("_dmarc." + domain, 16))
+    # Injected transports may be stateful and depend on the original call order.
+    if transport is not None or not _DNS_BATCHES.acquire(blocking=False):
+        return [_lookup(host, kind, timeout, transport) for host, kind in queries]
+    try:
+        # Keep A on this thread. Read results in the original order so the first
+        # error still wins, and join every worker before returning or raising.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            others = [pool.submit(_lookup, host, kind, timeout, None) for host, kind in queries[1:]]
+            return [_lookup(domain, 1, timeout, None), *(job.result() for job in others)]
+    finally:
+        _DNS_BATCHES.release()
+
+
 _HEADER_NAMES = {
     "hsts": "strict-transport-security", "csp": "content-security-policy",
     "x_content_type_options": "x-content-type-options", "x_frame_options": "x-frame-options",
@@ -333,14 +352,11 @@ def verify_domain(args: dict, *, dns_transport=None, tls_probe_fn=None) -> dict:
             or not re.fullmatch("[a-z][a-z0-9-]*", domain.rsplit(".", 1)[1])):
         raise _invalid()
 
-    def lookup(kind, host=domain):
-        return _lookup(host, kind, timeout, dns_transport)
-
-    a, aaaa = lookup(1), lookup(28)
+    a, aaaa, mx, txt, dmarc_txt = _domain_records(domain, timeout, dns_transport)
     ips = a + aaaa
     dns = {"resolves": bool(ips), "a": sorted(set(a)), "aaaa": sorted(set(aaaa)),
-           "mx": sorted(lookup(15), key=lambda v: (v["preference"], v["exchange"])),
-           "txt": sorted(lookup(16)), "dmarc_txt": sorted(lookup(16, "_dmarc." + domain))}
+           "mx": sorted(mx, key=lambda v: (v["preference"], v["exchange"])),
+           "txt": sorted(txt), "dmarc_txt": sorted(dmarc_txt)}
     spf, dmarc = _spf(dns["txt"]), _dmarc(dns["dmarc_txt"])
     probe = _empty_probe()
     if ips:

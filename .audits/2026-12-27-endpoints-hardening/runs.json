@@ -1,0 +1,266 @@
+{
+  "integration_commit": "969f2fbaed5031f3b1368686f150be2f004a593b",
+  "python": "3.14.7",
+  "node": "24.21.0",
+  "pytest": "9.2.0",
+  "valun_core": "1.2.1",
+  "strict_expected_failures_in_each_run": [
+    "tests/test_base_chaos.py::test_base_cap_below_price_without_tab",
+    "tests/test_base_chaos.py::test_base_rejected_payers_release_locks",
+    "tests/test_base_chaos.py::test_base_shared_database_admits_only_one_payment[cap]",
+    "tests/test_base_chaos.py::test_base_shared_database_admits_only_one_payment[replay]",
+    "tests/test_base_chaos.py::test_base_shared_database_admits_only_one_payment[retry]",
+    "tests/test_lightning_chaos.py::test_cancel_rpc_failure_does_not_claim_success",
+    "tests/test_lightning_chaos.py::test_redeemed_payment_locks_are_released",
+    "tests/test_mcp_discovery.py::test_server_discover",
+    "tests/test_mcp_discovery.py::test_tools_list_cache_metadata"
+  ],
+  "unmasked_regressions": {
+    "failed": 9,
+    "launch_gate_failed": 7,
+    "launch_gate_passed": 4,
+    "launch_gate_exit": 1
+  },
+  "rounds": [
+    {
+      "run": 1,
+      "wall_seconds": 44.84,
+      "pytest": "101 passed, 9 xfailed in 44.27s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    },
+    {
+      "run": 2,
+      "wall_seconds": 43.26,
+      "pytest": "101 passed, 9 xfailed in 42.68s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    },
+    {
+      "run": 3,
+      "wall_seconds": 46.96,
+      "pytest": "101 passed, 9 xfailed in 46.39s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    },
+    {
+      "run": 4,
+      "wall_seconds": 47.21,
+      "pytest": "101 passed, 9 xfailed in 46.60s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    },
+    {
+      "run": 5,
+      "wall_seconds": 45.74,
+      "pytest": "101 passed, 9 xfailed in 45.14s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    },
+    {
+      "run": 6,
+      "wall_seconds": 43.85,
+      "pytest": "101 passed, 9 xfailed in 43.25s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    },
+    {
+      "run": 7,
+      "wall_seconds": 44.19,
+      "pytest": "101 passed, 9 xfailed in 43.62s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    },
+    {
+      "run": 8,
+      "wall_seconds": 46.68,
+      "pytest": "101 passed, 9 xfailed in 46.06s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    },
+    {
+      "run": 9,
+      "wall_seconds": 43.66,
+      "pytest": "101 passed, 9 xfailed in 43.04s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    },
+    {
+      "run": 10,
+      "wall_seconds": 49.19,
+      "pytest": "101 passed, 9 xfailed in 48.55s",
+      "node": [
+        "tests 12",
+        "pass 12",
+        "fail 0",
+        "cancelled 0",
+        "skipped 0"
+      ],
+      "offline_proofs": 52,
+      "paid_fixture_calls": 44,
+      "batch": "32 -> 1",
+      "lint": "checked 52 files, 0 findings",
+      "exit_codes": {
+        "python": 0,
+        "node": 0,
+        "smoke": 0,
+        "lint": 0,
+        "demo_py": 0,
+        "demo_node": 0
+      }
+    }
+  ]
+}

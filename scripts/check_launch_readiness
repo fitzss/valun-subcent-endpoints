@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Run the Registry, mock Base and Python/Node receipt checks on loopback only."""
+
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STAGE2 = "tests/test_stage2_x402_base.py::"
+CHECKS = (
+    "tests/test_launch_readiness.py::test_registry_manifest",
+    STAGE2 + "test_x402_v2_base_challenge_v1_rejection_replay_retry_cage_and_422_latch",
+    STAGE2 + "test_cdp_and_circle_gateway_base_mainnet_and_dual_rail_l402_receipts",
+    STAGE2 + "test_x402_facilitator_failures_receipt_tampering_strip_and_mcp_manifests",
+)
+
+
+# Run the protected regressions without expected-failure handling. A valid
+# manifest and a successful mock payment alone cannot clear a release.
+BLOCKERS = (
+    "tests/test_base_chaos.py::test_base_cap_below_price_without_tab",
+    "tests/test_base_chaos.py::test_base_rejected_payers_release_locks",
+    *("tests/test_base_chaos.py::test_base_shared_database_admits_only_one_payment[" + case + "]"
+      for case in ("cap", "retry", "replay")),
+    "tests/test_mcp_discovery.py::test_server_discover",
+    "tests/test_mcp_discovery.py::test_tools_list_cache_metadata",
+)
+
+
+def loopback_only(event, args):
+    if event in {"socket.connect", "socket.bind", "socket.sendto"}:
+        host = args[1][0]
+    elif event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"}:
+        host = args[0]
+    else:
+        return
+    if host not in ("127.0.0.1", "::1"):
+        raise RuntimeError("Non-loopback network access blocked by launch check")
+
+
+class Results:
+    def __init__(self):
+        self.passed = set()
+
+    def pytest_runtest_logreport(self, report):
+        if report.when == "call" and report.passed and not hasattr(report, "wasxfail"):
+            self.passed.add(report.nodeid)
+
+
+def main():
+    if not __debug__:
+        raise SystemExit("Run without -O so every payment assertion executes.")
+    os.chdir(ROOT)
+    sys.dont_write_bytecode = True
+    sys.addaudithook(loopback_only)
+    for name in list(os.environ):
+        if name.startswith(("VALUN_", "PYTEST_")) or name in {"NODE_OPTIONS", "NODE_PATH"}:
+            del os.environ[name]
+    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    os.environ["NO_PROXY"] = "*"
+
+    import pytest
+
+    results = Results()
+    code = pytest.main(
+        ["-p", "no:cacheprovider", "--tb=no", "-q", "--runxfail", *CHECKS, *BLOCKERS],
+        plugins=[results],
+    )
+    if not set(CHECKS) <= results.passed:
+        raise SystemExit("Launch checks incomplete. All four core checks must pass without skips.")
+    print("PASS  server.json matches the pinned MCP Registry schema and Streamable HTTP endpoint")
+    print("PASS  eip155:8453 USDC x402 challenge, mock verification, settlement, replay and scoped cap")
+    print("PASS  Python and Node agree on #proof=v1z. receipts and reject tampered bundles offline")
+    if code or not set(BLOCKERS) <= results.passed:
+        raise SystemExit("BLOCKED  Protected Base or MCP checks failed or were skipped. See test IDs above.")
+    print("PASS  Base contention and MCP discovery checks")
+
+
+if __name__ == "__main__":
+    main()

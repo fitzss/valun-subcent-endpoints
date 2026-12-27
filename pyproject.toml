@@ -5,7 +5,7 @@ requires-python = ">=3.12"
 dependencies = ["valun-core==1.2.1"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "jsonschema>=4.22,<5", "rfc3986-validator>=0.1.1"]
 
 [project.scripts]
 valun-subcent-server = "server.app:main"

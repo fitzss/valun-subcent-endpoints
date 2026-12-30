@@ -1,0 +1,182 @@
+[
+  {
+    "code": "PAY-01",
+    "severity": "high",
+    "file_path": "tests/test_launch_stress.py",
+    "baseline_metric": "No combined seed-pinned workload on main",
+    "measured_gain": "5,128 checks passed. Eight calls and 184 HTTP 409s across 192 submissions, 24,000 micro-USD.",
+    "risk": "low",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "verified"
+  },
+  {
+    "code": "GATE-01",
+    "severity": "high",
+    "file_path": "scripts/check_launch_readiness.py",
+    "baseline_metric": "The staged preflight omitted Lightning failures and browser execution",
+    "measured_gain": "All 123 Python tests run unmasked. Missing Base checks prevent a false pass.",
+    "risk": "low",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "verified"
+  },
+  {
+    "code": "TLS-01",
+    "severity": "high",
+    "file_path": "server/ssrf.py",
+    "baseline_metric": "64 contexts and 257.11 ms median per synthetic burst",
+    "measured_gain": "One context and 16.08 ms median, 93.75% less elapsed time for this workload. Seven TLS and boundary tests passed.",
+    "risk": "low",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "verified"
+  },
+  {
+    "code": "META-01",
+    "severity": "medium",
+    "file_path": "docs/mcp-directory-packets/directory-metadata.json",
+    "baseline_metric": "Staged packet described unverified production rails and a version bump",
+    "measured_gain": "11 offline Registry and metadata checks passed on 0.1.0, including nine rejections.",
+    "risk": "low",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "verified"
+  },
+  {
+    "code": "BASE-01",
+    "severity": "critical",
+    "file_path": "server/ledger.py",
+    "baseline_metric": "969f2fb shared database, two 3,000 micro-USD deliveries under one 3,000 cap",
+    "measured_gain": "No fix. Both mock settlements completed. Base withheld.",
+    "risk": "high",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "BASE-02",
+    "severity": "critical",
+    "file_path": "server/ledger.py",
+    "baseline_metric": "969f2fb shared database, same action with two nonces",
+    "measured_gain": "No fix. Two mock settlements and one recorded payment. Base withheld.",
+    "risk": "high",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "BASE-03",
+    "severity": "high",
+    "file_path": "server/ledger.py",
+    "baseline_metric": "969f2fb explicit 2,999 cap without a tab",
+    "measured_gain": "No fix. One 3,000 micro-USD mock payment completed.",
+    "risk": "high",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "BASE-04",
+    "severity": "high",
+    "file_path": "server/ledger.py",
+    "baseline_metric": "969f2fb shared nonce across two instances",
+    "measured_gain": "No fix. Duplicate settlement was attempted twice and the second request returned HTTP 401 instead of 409.",
+    "risk": "high",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "LN-01",
+    "severity": "high",
+    "file_path": "server/ledger.py",
+    "baseline_metric": "Mock cancellation failed and the provider still reported ACCEPTED",
+    "measured_gain": "No fix. The ledger reported cancellation. Zero settlements in this case.",
+    "risk": "high",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "JCS-01",
+    "severity": "high",
+    "file_path": "server/receipts.py",
+    "baseline_metric": "25 signed and malformed cases across Python, Node and Chrome",
+    "measured_gain": "23 unanimous verdicts. Only Python accepted leading whitespace and an escaped field name. No verifier changed.",
+    "risk": "high",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "MCP-01",
+    "severity": "high",
+    "file_path": "server/app.py",
+    "baseline_metric": "Advertises MCP 2026-07-28",
+    "measured_gain": "No fix. Discovery returned HTTP 400 and JSON-RPC -32601.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "MCP-02",
+    "severity": "high",
+    "file_path": "server/app.py",
+    "baseline_metric": "Complete tool listing",
+    "measured_gain": "No fix. The list omits resultType, ttlMs and cacheScope.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "MCP-03",
+    "severity": "high",
+    "file_path": "server/app.py",
+    "baseline_metric": "All three paid tool calls",
+    "measured_gain": "No fix. All three completed calls lack resultType.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "MCP-04",
+    "severity": "high",
+    "file_path": "server/app.py",
+    "baseline_metric": "Transport and JSON-RPC contracts",
+    "measured_gain": "No fix. Eight transport cases and the internal-error envelope fail. Six standard request errors passed.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "LN-02",
+    "severity": "medium",
+    "file_path": "server/ledger.py",
+    "baseline_metric": "Eight independent synthetic redemptions",
+    "measured_gain": "No fix. Eight payment locks remain.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "BASE-05",
+    "severity": "medium",
+    "file_path": "server/ledger.py",
+    "baseline_metric": "969f2fb rejects 64 mock payers",
+    "measured_gain": "No fix. All 64 payer locks remain.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "TYPE-01",
+    "severity": "medium",
+    "file_path": "server/app.py",
+    "baseline_metric": "11 default mypy errors in five files on main",
+    "measured_gain": "Three corrected in the fetcher. Eight remain across app, ledger, lightning_rail and tools/audit_diff.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  },
+  {
+    "code": "TYPE-02",
+    "severity": "medium",
+    "file_path": "tests/test_tab_chaos.py",
+    "baseline_metric": "75 diagnostics on main with --check-untyped-defs",
+    "measured_gain": "87 on candidate. Three fixed and 15 additional diagnostics in two unchanged staged test files.",
+    "risk": "low",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "manual_review_only"
+  }
+]

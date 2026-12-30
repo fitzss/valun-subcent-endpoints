@@ -1,0 +1,203 @@
+Local gate output for b7b1290c3dad90ea20437c84fbfef3ec7bed6693
+Windows PowerShell with .venv/Scripts first on PATH and Python bytecode disabled.
+Test processes ran without payment or proxy configuration. No real services were used.
+Commands below include repeated subsets for diagnosis. Their test counts overlap.
+The demo commands discard the generated receipt data. Exit codes follow each command group.
+The strict Python preflight includes all tests and passes --runxfail to pytest.
+
+> python -B scripts/check_launch_readiness.py
+.....................F....................FF.........FFFFFFFFFFFFF.F.... [ 58%]
+...................................................                      [100%]
+=========================== short test summary info ===========================
+FAILED tests/test_launch_parity.py::test_offline_receipt_parity - AssertionEr...
+FAILED tests/test_lightning_chaos.py::test_cancel_rpc_failure_does_not_claim_success
+FAILED tests/test_lightning_chaos.py::test_redeemed_payment_locks_are_released
+FAILED tests/test_mcp_contract.py::test_call_result_type[extract] - Assertion...
+FAILED tests/test_mcp_contract.py::test_call_result_type[verify_domain] - Ass...
+FAILED tests/test_mcp_contract.py::test_call_result_type[audit_diff] - Assert...
+FAILED tests/test_mcp_contract.py::test_internal_rpc_error - AssertionError: ...
+FAILED tests/test_mcp_contract.py::test_streamable_http_errors[unknown-method-expected0]
+FAILED tests/test_mcp_contract.py::test_streamable_http_errors[unsupported-version-expected1]
+FAILED tests/test_mcp_contract.py::test_streamable_http_errors[missing-method-expected2]
+FAILED tests/test_mcp_contract.py::test_streamable_http_errors[missing-version-expected3]
+FAILED tests/test_mcp_contract.py::test_streamable_http_errors[missing-name-expected4]
+FAILED tests/test_mcp_contract.py::test_streamable_http_errors[different-method-expected5]
+FAILED tests/test_mcp_contract.py::test_streamable_http_errors[different-version-expected6]
+FAILED tests/test_mcp_contract.py::test_streamable_http_errors[different-name-expected7]
+FAILED tests/test_mcp_discovery.py::test_server_discover - test_mcp_discovery...
+FAILED tests/test_mcp_discovery.py::test_tools_list_cache_metadata - test_mcp...
+17 failed, 106 passed in 38.77s
+FAIL  Stage 2 requires the Base facilitator and all 8 Base release checks
+[exit 1]
+
+> python -B -m pytest -q -p no:cacheprovider --runxfail --tb=short tests/test_launch_parity.py
+F                                                                        [100%]
+================================== FAILURES ===================================
+_________________________ test_offline_receipt_parity _________________________
+tests\test_launch_parity.py:178: in test_offline_receipt_parity
+    assert not mismatches
+E   AssertionError: assert not [('python', 'whitespace'), ('python', 'escaped_key')]
+=========================== short test summary info ===========================
+FAILED tests/test_launch_parity.py::test_offline_receipt_parity - AssertionEr...
+1 failed in 1.88s
+[exit 1]
+
+> $original = git ls-tree -r --name-only origin/main -- tests | Where-Object { $_ -match '^tests/test.*\.py$' }
+python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no $original
+................................................................         [100%]
+64 passed in 15.49s
+[exit 0]
+
+> python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no tests/test_launch_stress.py
+....                                                                     [100%]
+4 passed in 5.29s
+[exit 0]
+
+> python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no tests/test_launch_readiness.py tests/test_extract_tls_bursts.py
+..................                                                       [100%]
+18 passed in 0.93s
+[exit 0]
+
+> node --test --test-isolation=none tests/test_node_e2e.mjs
+✔ parameterized hash, curve arithmetic and signed scalars (8.522ms)
+✔ strict JSON and bounded proof decoding (3.6127ms)
+✔ 64-bit replay boundary, reverse order and idempotent settlement (406.7681ms)
+✔ no double execution and no spend on failed output or invalid voucher (24.7491ms)
+✔ offline verifier checks issuer, signature and signed arithmetic (53.7331ms)
+✔ live Node HTTP, x402, MPP, L1 tab, MCP, settlement and public counters (145.9468ms)
+✔ Worker local discovery, edge preflight, clean proxy and failures (19.6875ms)
+▶ Node 24 and Python live interoperability
+  ✔ deterministic signing vector and fresh JS vouchers for four protocols (111.4477ms)
+  ✔ Python origin accepts 32..1 and signs a single 96000 micro ticket (1009.612ms)
+  ✔ Python validates Node direct, HTTP and MCP receipts and a 64000 micro settlement (572.0991ms)
+  ✔ Worker negotiates exclusive offers and forwards signed alias requests to Python (83.7692ms)
+✔ Node 24 and Python live interoperability (2761.0872ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3448.5252
+[exit 0]
+
+> python -B scripts/smoke_e2e.py
+{
+  "batch_compression": "44 -> 5",
+  "burst": "32 -> 1",
+  "calls_batched_total": 44,
+  "calls_by_endpoint": {
+    "/v1/audit-diff": 36,
+    "/v1/extract": 4,
+    "/v1/verify-domain": 4
+  },
+  "calls_by_protocol": {
+    "mcp": 3,
+    "mpp": 3,
+    "valun_tab": 35,
+    "x402": 3
+  },
+  "card_30c_floor_micro": 13200000,
+  "custody_held_micro": 0,
+  "effective_settlement_tickets": 5,
+  "fees_saved_vs_card_30c_micro": 11700000,
+  "fees_saved_vs_mpp_50c_micro": 19500000,
+  "gross_card_30c_floor_avoided_micro": 13200000,
+  "gross_micro_calls": 44,
+  "gross_mpp_50c_floor_avoided_micro": 22000000,
+  "gross_volume_micro": 316000,
+  "leaked_micro": 0,
+  "mpp_50c_floor_micro": 22000000,
+  "offline_checks": 52,
+  "ok": true,
+  "replays_blocked": 1,
+  "retry_loops_killed": 1,
+  "ssrf_blocked": 1,
+  "tabs_open": 0,
+  "tabs_settled": 5,
+  "transport": "loopback HTTP with fixture DNS/TLS/HTTPS",
+  "unit": "USD_MICRO",
+  "valun_per_call_fee_micro": 0
+}
+[exit 0]
+
+> python -B starter/python/example_5line.py --demo | Out-Null
+Write-Output "Python demo exit $LASTEXITCODE"
+node starter/node/example_5line.mjs --demo | Out-Null
+Write-Output "Node demo exit $LASTEXITCODE"
+Python demo exit 0
+Node demo exit 0
+[exit 0]
+
+> python -B scripts/anti_custody_lint.py
+Anti-custody lint checked 53 files, 0 findings
+[exit 0]
+
+> $sources = git ls-files -- '*.mjs'
+foreach ($file in $sources) { node --check $file; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+Write-Output "$($sources.Count) JavaScript modules passed syntax checks"
+7 JavaScript modules passed syntax checks
+[exit 0]
+
+> $env:MYPYPATH=(Resolve-Path tests).Path
+python -B -m mypy --cache-dir=.venv/mypy --follow-untyped-imports --explicit-package-bases server starter/python tests scripts --no-pretty --hide-error-context
+scripts\check_launch_readiness.py:44: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+server\lightning_rail.py:555: error: Item "None" of "Any | dict[Any, Any] | None" has no attribute "get"  [union-attr]
+server\tools\audit_diff.py:47: error: Value expression in dictionary comprehension has incompatible type "Pattern[str]"; expected type "str"  [misc]
+server\ledger.py:442: error: Incompatible types in assignment (expression has type "tuple[()]", variable has type "tuple[Any]")  [assignment]
+server\ledger.py:752: error: Incompatible types in assignment (expression has type "tuple[()]", variable has type "tuple[Any]")  [assignment]
+server\ledger.py:771: error: "SubcentError" has no attribute "hold_cancelled"  [attr-defined]
+server\app.py:465: error: "_Server" has no attribute "app"  [attr-defined]
+server\app.py:467: error: Too many values to unpack (2 expected, 4 provided)  [misc]
+server\app.py:468: error: If x = b'abc' then f"{x}" or "{}".format(x) produces "b'abc'", not "abc". If this is desired behavior, use f"{x!r}" or "{!r}".format(x). Otherwise, decode the bytes  [str-bytes-safe]
+tests\test_wave_a_l402.py:578: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+tests\test_wave_a_l402.py:579: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+tests\test_wave_a_l402.py:729: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+tests\test_launch_stress.py:85: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+tests\test_launch_stress.py:150: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+Found 8 errors in 4 files (checked 38 source files)
+[exit 1]
+
+> $env:MYPYPATH=(Resolve-Path tests).Path
+python -B -m mypy --cache-dir=.venv/mypy --follow-untyped-imports --explicit-package-bases server starter/python tests scripts --no-pretty --hide-error-context --check-untyped-defs | Tee-Object -FilePath .venv/strong-candidate.txt | Select-Object -Last 1
+Found 87 errors in 14 files (checked 38 source files)
+[exit 1]
+
+> python -B scripts/bench_extract_tls.py --root ../baseline-subcent-1229 --runs 7
+python -B scripts/bench_extract_tls.py --root . --runs 7
+contexts per burst: [64, 64, 64, 64, 64, 64, 64]
+burst ms: [258.79, 250.39, 252.11, 258.37, 251.4, 257.11, 257.99]
+median ms: 257.11
+contexts per burst: [1, 1, 1, 1, 1, 1, 1]
+burst ms: [17.9, 16.26, 17.23, 15.44, 14.59, 15.24, 16.08]
+median ms: 16.08
+[exit 0]
+
+> git diff --check origin/main...HEAD
+git diff --name-only origin/main...HEAD -- server starter deploy '*.toml' | Sort-Object
+git diff --exit-code origin/main HEAD -- $(git ls-tree -r --name-only origin/main -- server starter tests deploy scripts | Where-Object { $_ -ne 'server/ssrf.py' })
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+Write-Output 'Original code and tests outside server/ssrf.py unchanged'
+git status --short --branch
+pyproject.toml
+server/ssrf.py
+Original code and tests outside server/ssrf.py unchanged
+## release/subcent-launch-candidate-20261229
+[exit 0]
+
+Separate detached comparison at 969f2fbaed5031f3b1368686f150be2f004a593b
+> python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no tests/test_base_chaos.py tests/test_lightning_chaos.py tests/test_mcp_discovery.py
+......FFFFF.....FFF.F                                                    [100%]
+=========================== short test summary info ===========================
+FAILED tests/test_base_chaos.py::test_base_cap_below_price_without_tab - test...
+FAILED tests/test_base_chaos.py::test_base_rejected_payers_release_locks - te...
+FAILED tests/test_base_chaos.py::test_base_shared_database_admits_only_one_payment[cap]
+FAILED tests/test_base_chaos.py::test_base_shared_database_admits_only_one_payment[retry]
+FAILED tests/test_base_chaos.py::test_base_shared_database_admits_only_one_payment[replay]
+FAILED tests/test_lightning_chaos.py::test_cancel_rpc_failure_does_not_claim_success
+FAILED tests/test_lightning_chaos.py::test_redeemed_payment_locks_are_released
+FAILED tests/test_mcp_discovery.py::test_server_discover - test_mcp_discovery...
+FAILED tests/test_mcp_discovery.py::test_tools_list_cache_metadata - test_mcp...
+9 failed, 12 passed in 14.06s
+[exit 1]

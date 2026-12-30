@@ -3,13 +3,15 @@
 import hashlib
 import json
 import tomllib
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft7Validator
 
-from server import SERVER_VERSION
+from server import SERVER_VERSION, USD_MICRO
 from server.jcs_strict import strict_json_loads
+from server.tools import TOOLS_BY_NAME
 
 ROOT = Path(__file__).resolve().parents[1]
 # Unmodified official schema from its $id URL. Normalize checkout line endings
@@ -55,6 +57,22 @@ def test_registry_manifest(validator):
         "url": "https://github.com/fitzss/valun-subcent-endpoints",
     }
     assert manifest["websiteUrl"] == "https://valun.tech"
+
+
+def test_directory_metadata_matches_local_tools():
+    manifest = strict_json_loads((ROOT / "server.json").read_bytes())
+    packet = strict_json_loads((ROOT / "docs/mcp-directory-packets/directory-metadata.json").read_bytes())
+    assert packet == {
+        "name": manifest["title"], "registryId": manifest["name"], "version": manifest["version"],
+        "shortDescription": manifest["description"], "repositoryUrl": manifest["repository"]["url"],
+        "websiteUrl": manifest["websiteUrl"], "remoteMcpUrl": REMOTE["url"], "transport": REMOTE["type"],
+        "tools": [
+            {"name": spec.name, "route": spec.path, "schemaSha256": spec.schema_sha256,
+             "priceMicroUsd": spec.price_micro_usd,
+             "priceUsd": f"${Decimal(spec.price_micro_usd) / USD_MICRO:f}"}
+            for spec in TOOLS_BY_NAME.values()
+        ],
+    }
 
 
 @pytest.mark.parametrize("changes", [

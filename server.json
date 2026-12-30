@@ -1,7 +1,8 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.fitzss/valun-subcent-endpoints",
-  "description": "Zero-custody sub-cent MCP tools ($0.003-$0.008) with offline receipts and no API keys.",
+  "title": "Valun Sub-Cent Endpoints",
+  "description": "Extract pages, check domains and review diffs with signed testnet vouchers and offline receipts.",
   "version": "0.1.0",
   "repository": {
     "url": "https://github.com/fitzss/valun-subcent-endpoints",

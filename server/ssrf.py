@@ -6,7 +6,9 @@ import math
 import re
 import socket
 import ssl
+import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import quote, urljoin, urlsplit
 
 from ._valun_loader import normalize_domain
@@ -257,20 +259,50 @@ class _DeadlineReader(io.RawIOBase):
         return self.sock.recv_into(buffer)
 
 
+class _ContextGroup:
+    def __init__(self):
+        self.context = ssl.create_default_context()
+        self.expires = time.monotonic() + 8.0
+        self.users = 0
+
+
+_context_lock = threading.Lock()
+_current_group = None
+
+
+@contextmanager
+def _fetch_context():
+    """Share an unmodified trust store only across overlapping fetches."""
+    global _current_group
+    with _context_lock:
+        if _current_group is None or time.monotonic() >= _current_group.expires:
+            _current_group = _ContextGroup()
+        group = _current_group
+        group.users += 1
+    try:
+        yield group.context
+    finally:
+        with _context_lock:
+            group.users -= 1
+            # A slow fetch can outlive its group under sustained load.
+            if group.users == 0 and _current_group is group:
+                _current_group = None
+
+
 def _pinned_get(host, ip, port, path, headers, timeout, limit):
     request = f"GET {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
     family = socket.AF_INET6 if ":" in ip else socket.AF_INET
-    context = ssl.create_default_context()
-    deadline = time.monotonic() + timeout
-    with socket.socket(family, socket.SOCK_STREAM) as tcp:
-        tcp.settimeout(timeout)
-        tcp.connect((ip, port))
-        tcp.settimeout(_remaining(deadline))
-        with context.wrap_socket(tcp, server_hostname=host, suppress_ragged_eofs=False) as tls:
-            tls.settimeout(_remaining(deadline))
-            tls.sendall((request + "\r\n").encode("ascii"))
-            with io.BufferedReader(_DeadlineReader(tls, deadline)) as stream:
-                return _read_response(stream, limit)
+    with _fetch_context() as context:
+        deadline = time.monotonic() + timeout
+        with socket.socket(family, socket.SOCK_STREAM) as tcp:
+            tcp.settimeout(timeout)
+            tcp.connect((ip, port))
+            tcp.settimeout(_remaining(deadline))
+            with context.wrap_socket(tcp, server_hostname=host, suppress_ragged_eofs=False) as tls:
+                tls.settimeout(_remaining(deadline))
+                tls.sendall((request + "\r\n").encode("ascii"))
+                with io.BufferedReader(_DeadlineReader(tls, deadline)) as stream:
+                    return _read_response(stream, limit)
 
 
 def _test_response(response, limit):

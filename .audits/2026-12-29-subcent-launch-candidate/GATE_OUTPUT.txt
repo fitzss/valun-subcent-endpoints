@@ -1,9 +1,10 @@
-Local gate output for b7b1290c3dad90ea20437c84fbfef3ec7bed6693
+Local gate output for ce479ac7b6cf40d86d9b26f275d5ac0be664380f
 Windows PowerShell with .venv/Scripts first on PATH and Python bytecode disabled.
-Test processes ran without payment or proxy configuration. No real services were used.
-Commands below include repeated subsets for diagnosis. Their test counts overlap.
-The demo commands discard the generated receipt data. Exit codes follow each command group.
-The strict Python preflight includes all tests and passes --runxfail to pytest.
+Test processes ran without payment or proxy configuration. No live services were used.
+Diagnostic subsets overlap the full suite. Demo commands discard generated receipt data.
+Exit codes follow each command group. The Python preflight uses --runxfail.
+All 17 failing pytest IDs match a200999. The only source changes were fixture setup in
+tests/test_tab_chaos.py and tests/test_lightning_chaos.py.
 
 > python -B scripts/check_launch_readiness.py
 .....................F....................FF.........FFFFFFFFFFFFF.F.... [ 58%]
@@ -26,8 +27,16 @@ FAILED tests/test_mcp_contract.py::test_streamable_http_errors[different-version
 FAILED tests/test_mcp_contract.py::test_streamable_http_errors[different-name-expected7]
 FAILED tests/test_mcp_discovery.py::test_server_discover - test_mcp_discovery...
 FAILED tests/test_mcp_discovery.py::test_tools_list_cache_metadata - test_mcp...
-17 failed, 106 passed in 38.77s
+17 failed, 106 passed in 39.94s
 FAIL  Stage 2 requires the Base facilitator and all 8 Base release checks
+[exit 1]
+
+> python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no tests/test_lightning_chaos.py tests/test_tab_chaos.py
+.....FF.....                                                             [100%]
+=========================== short test summary info ===========================
+FAILED tests/test_lightning_chaos.py::test_cancel_rpc_failure_does_not_claim_success
+FAILED tests/test_lightning_chaos.py::test_redeemed_payment_locks_are_released
+2 failed, 10 passed in 16.20s
 [exit 1]
 
 > python -B -m pytest -q -p no:cacheprovider --runxfail --tb=short tests/test_launch_parity.py
@@ -39,39 +48,39 @@ tests\test_launch_parity.py:178: in test_offline_receipt_parity
 E   AssertionError: assert not [('python', 'whitespace'), ('python', 'escaped_key')]
 =========================== short test summary info ===========================
 FAILED tests/test_launch_parity.py::test_offline_receipt_parity - AssertionEr...
-1 failed in 1.88s
+1 failed in 1.93s
 [exit 1]
 
 > $original = git ls-tree -r --name-only origin/main -- tests | Where-Object { $_ -match '^tests/test.*\.py$' }
 python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no $original
 ................................................................         [100%]
-64 passed in 15.49s
+64 passed in 15.53s
 [exit 0]
 
 > python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no tests/test_launch_stress.py
 ....                                                                     [100%]
-4 passed in 5.29s
+4 passed in 5.75s
 [exit 0]
 
 > python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no tests/test_launch_readiness.py tests/test_extract_tls_bursts.py
 ..................                                                       [100%]
-18 passed in 0.93s
+18 passed in 0.91s
 [exit 0]
 
 > node --test --test-isolation=none tests/test_node_e2e.mjs
-✔ parameterized hash, curve arithmetic and signed scalars (8.522ms)
-✔ strict JSON and bounded proof decoding (3.6127ms)
-✔ 64-bit replay boundary, reverse order and idempotent settlement (406.7681ms)
-✔ no double execution and no spend on failed output or invalid voucher (24.7491ms)
-✔ offline verifier checks issuer, signature and signed arithmetic (53.7331ms)
-✔ live Node HTTP, x402, MPP, L1 tab, MCP, settlement and public counters (145.9468ms)
-✔ Worker local discovery, edge preflight, clean proxy and failures (19.6875ms)
+✔ parameterized hash, curve arithmetic and signed scalars (15.049ms)
+✔ strict JSON and bounded proof decoding (2.9465ms)
+✔ 64-bit replay boundary, reverse order and idempotent settlement (411.535ms)
+✔ no double execution and no spend on failed output or invalid voucher (28.9974ms)
+✔ offline verifier checks issuer, signature and signed arithmetic (33.0028ms)
+✔ live Node HTTP, x402, MPP, L1 tab, MCP, settlement and public counters (129.5589ms)
+✔ Worker local discovery, edge preflight, clean proxy and failures (10.1407ms)
 ▶ Node 24 and Python live interoperability
-  ✔ deterministic signing vector and fresh JS vouchers for four protocols (111.4477ms)
-  ✔ Python origin accepts 32..1 and signs a single 96000 micro ticket (1009.612ms)
-  ✔ Python validates Node direct, HTTP and MCP receipts and a 64000 micro settlement (572.0991ms)
-  ✔ Worker negotiates exclusive offers and forwards signed alias requests to Python (83.7692ms)
-✔ Node 24 and Python live interoperability (2761.0872ms)
+  ✔ deterministic signing vector and fresh JS vouchers for four protocols (118.6117ms)
+  ✔ Python origin accepts 32..1 and signs a single 96000 micro ticket (887.8019ms)
+  ✔ Python validates Node direct, HTTP and MCP receipts and a 64000 micro settlement (505.1053ms)
+  ✔ Worker negotiates exclusive offers and forwards signed alias requests to Python (63.9421ms)
+✔ Node 24 and Python live interoperability (2503.4135ms)
 ℹ tests 12
 ℹ suites 0
 ℹ pass 12
@@ -79,7 +88,7 @@ python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no $original
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 3448.5252
+ℹ duration_ms 3158.469
 [exit 0]
 
 > python -B scripts/smoke_e2e.py
@@ -161,17 +170,117 @@ Found 8 errors in 4 files (checked 38 source files)
 
 > $env:MYPYPATH=(Resolve-Path tests).Path
 python -B -m mypy --cache-dir=.venv/mypy --follow-untyped-imports --explicit-package-bases server starter/python tests scripts --no-pretty --hide-error-context --check-untyped-defs | Tee-Object -FilePath .venv/strong-candidate.txt | Select-Object -Last 1
+Found 72 errors in 12 files (checked 38 source files)
+[exit 1]
+
+Pre-edit baseline from a200999, captured before any changes
+> $env:MYPYPATH=(Resolve-Path tests).Path
+python -B -m mypy --cache-dir=.venv/mypy --follow-untyped-imports --explicit-package-bases server starter/python tests scripts --no-pretty --hide-error-context --check-untyped-defs | Tee-Object -FilePath .venv/fixtures-before.txt | Where-Object { $_ -match "^Found|test_(lightning|tab)_chaos.py" }
+tests\test_tab_chaos.py:48: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "LightningBackend | None"  [arg-type]
+tests\test_tab_chaos.py:48: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "int | None"  [arg-type]
+tests\test_tab_chaos.py:48: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "str | Path | None"  [arg-type]
+tests\test_tab_chaos.py:82: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "LightningBackend | None"  [arg-type]
+tests\test_tab_chaos.py:82: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "int | None"  [arg-type]
+tests\test_tab_chaos.py:82: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "str | Path | None"  [arg-type]
+tests\test_tab_chaos.py:95: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "LightningBackend | None"  [arg-type]
+tests\test_tab_chaos.py:95: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "int | None"  [arg-type]
+tests\test_tab_chaos.py:95: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "str | Path | None"  [arg-type]
+tests\test_tab_chaos.py:119: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "LightningBackend | None"  [arg-type]
+tests\test_tab_chaos.py:119: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "int | None"  [arg-type]
+tests\test_tab_chaos.py:119: error: Argument 2 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "str | Path | None"  [arg-type]
+tests\test_lightning_chaos.py:22: error: Cannot assign to a method  [method-assign]
+tests\test_lightning_chaos.py:23: error: Cannot assign to a method  [method-assign]
+tests\test_lightning_chaos.py:26: error: Argument 4 to "SubcentServerApp" has incompatible type "**dict[str, Callable[[Any, Any, Any], Any]]"; expected "str | Path | None"  [arg-type]
 Found 87 errors in 14 files (checked 38 source files)
 [exit 1]
 
+Extended check on detached origin/main (1c11a6d)
+> Set-Location -LiteralPath ../baseline-subcent-1229
+$env:MYPYPATH=(Resolve-Path tests).Path
+python -B -m mypy --cache-dir=../valun-subcent-endpoints/.venv/mypy-baseline --follow-untyped-imports --explicit-package-bases server starter/python tests scripts --no-pretty --hide-error-context --check-untyped-defs | Tee-Object -FilePath ../valun-subcent-endpoints/.venv/strong-baseline.txt | Select-Object -Last 1
+Found 75 errors in 13 files (checked 26 source files)
+[exit 1]
+
+Diagnostic comparison from the candidate root
+> @'
+from collections import Counter
+from pathlib import Path
+def errors(name):
+    lines=Path('.venv/'+name+'.txt').read_text('utf-8-sig').splitlines()
+    return Counter(x for x in lines if ': error:' in x)
+main=errors('strong-baseline')
+after=errors('strong-candidate')
+before=errors('fixtures-before')
+assert not (after-main) and not (after-before)
+assert (len(list(main.elements())),sum(before.values()),sum(after.values()))==(75,87,72)
+print('No new diagnostics vs main or a200999.')
+print('Main errors removed:', Counter(x.split(':')[0] for x in (main-after).elements()))
+print('Fixture errors removed:', Counter(x.split(':')[0] for x in (before-after).elements()))
+'@ | python -B -
+No new diagnostics vs main or a200999.
+Main errors removed: Counter({'server\\ssrf.py': 3})
+Fixture errors removed: Counter({'tests\\test_tab_chaos.py': 12, 'tests\\test_lightning_chaos.py': 3})
+[exit 0]
+
+Fixture equivalence check from the candidate root
+> @'
+from collections import Counter
+from pathlib import Path
+import ast,subprocess
+def errors(when):
+    file = 'fixtures-before' if when == 'before' else 'strong-candidate'
+    lines=Path('.venv/'+file+'.txt').read_text('utf-8-sig')
+    return Counter(x for x in lines.splitlines() if ': error:' in x)
+before,after=map(errors,['before','after'])
+removed=Counter(line.split(':')[0].replace(chr(92),'/') for line in (before-after).elements())
+assert (sum(before.values()),sum(after.values()))==(87,72)
+assert not (after-before) and removed=={'tests/test_lightning_chaos.py':3,'tests/test_tab_chaos.py':12}
+print('Extended mypy error comparison: 87 -> 72. No new diagnostics.')
+print('Removed 3 from Lightning, 12 from tab. No other diagnostics changed.')
+class NormalizeFixture(ast.NodeTransformer):
+    def visit_Call(self,n):
+        if ast.unparse(n)=='tab_app(ledger)':
+            return ast.parse('SubcentServerApp(ledger, **HOOKS)',mode='eval').body
+        return self.generic_visit(n)
+for name in ['lightning','tab']:
+    file='tests/test_'+name+'_chaos.py'
+    old=ast.parse(subprocess.check_output(['git','show','a200999:'+file]))
+    new=ast.parse(Path(file).read_bytes())
+    for t in [ast.Assert,ast.Raise]:
+        def nodes(tree):
+            return [ast.dump(n) for n in ast.walk(tree) if isinstance(n,t)]
+        assert nodes(old)==nodes(new)
+        print(name,t.__name__,len(nodes(old)),'identical')
+    def decorators(tree):
+        return [(n.name,ast.dump(d)) for n in tree.body if isinstance(n,ast.FunctionDef) and n.name.startswith('test_') for d in n.decorator_list]
+    assert decorators(old)==decorators(new)
+    print(name,'test decorators',len(decorators(old)),'identical')
+    def tests(tree):
+        return [ast.dump(n) for n in tree.body if isinstance(n,ast.FunctionDef) and n.name.startswith('test_')]
+    assert tests(old)==tests(NormalizeFixture().visit(new))
+    print(name, len(tests(old)), 'test functions equivalent after normalizing the fixture call')
+'@ | python -B -
+Extended mypy error comparison: 87 -> 72. No new diagnostics.
+Removed 3 from Lightning, 12 from tab. No other diagnostics changed.
+lightning Assert 37 identical
+lightning Raise 2 identical
+lightning test decorators 3 identical
+lightning 5 test functions equivalent after normalizing the fixture call
+tab Assert 33 identical
+tab Raise 0 identical
+tab test decorators 1 identical
+tab 3 test functions equivalent after normalizing the fixture call
+[exit 0]
+
+Candidate root with the detached origin/main worktree available
 > python -B scripts/bench_extract_tls.py --root ../baseline-subcent-1229 --runs 7
 python -B scripts/bench_extract_tls.py --root . --runs 7
 contexts per burst: [64, 64, 64, 64, 64, 64, 64]
-burst ms: [258.79, 250.39, 252.11, 258.37, 251.4, 257.11, 257.99]
-median ms: 257.11
+burst ms: [247.49, 247.64, 253.57, 256.93, 255.92, 253.72, 255.89]
+median ms: 253.72
 contexts per burst: [1, 1, 1, 1, 1, 1, 1]
-burst ms: [17.9, 16.26, 17.23, 15.44, 14.59, 15.24, 16.08]
-median ms: 16.08
+burst ms: [16.29, 14.35, 15.11, 15.2, 15.67, 15.31, 14.99]
+median ms: 15.2
 [exit 0]
 
 > git diff --check origin/main...HEAD
@@ -183,11 +292,12 @@ git status --short --branch
 pyproject.toml
 server/ssrf.py
 Original code and tests outside server/ssrf.py unchanged
-## release/subcent-launch-candidate-20261229
+## release/subcent-launch-candidate-20261229...origin/release/subcent-launch-candidate-20261229 [ahead 1]
 [exit 0]
 
 Separate detached comparison at 969f2fbaed5031f3b1368686f150be2f004a593b
-> python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no tests/test_base_chaos.py tests/test_lightning_chaos.py tests/test_mcp_discovery.py
+> Set-Location -LiteralPath ../staged-verification-1229
+python -B -m pytest -q -p no:cacheprovider --runxfail --tb=no tests/test_base_chaos.py tests/test_lightning_chaos.py tests/test_mcp_discovery.py
 ......FFFFF.....FFF.F                                                    [100%]
 =========================== short test summary info ===========================
 FAILED tests/test_base_chaos.py::test_base_cap_below_price_without_tab - test...
@@ -199,5 +309,5 @@ FAILED tests/test_lightning_chaos.py::test_cancel_rpc_failure_does_not_claim_suc
 FAILED tests/test_lightning_chaos.py::test_redeemed_payment_locks_are_released
 FAILED tests/test_mcp_discovery.py::test_server_discover - test_mcp_discovery...
 FAILED tests/test_mcp_discovery.py::test_tools_list_cache_metadata - test_mcp...
-9 failed, 12 passed in 14.06s
+9 failed, 12 passed in 15.11s
 [exit 1]

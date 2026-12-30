@@ -23,8 +23,8 @@
     "code": "TLS-01",
     "severity": "high",
     "file_path": "server/ssrf.py",
-    "baseline_metric": "64 contexts and 257.11 ms median per synthetic burst",
-    "measured_gain": "One context and 16.08 ms median, 93.75% less elapsed time for this workload. Seven TLS and boundary tests passed.",
+    "baseline_metric": "64 contexts and 253.72 ms median per synthetic burst",
+    "measured_gain": "One context and 15.20 ms median, 94.01% less elapsed time for this workload. Seven TLS and boundary tests passed.",
     "risk": "low",
     "pr_branch": "release/subcent-launch-candidate-20261229",
     "status": "verified"
@@ -35,6 +35,16 @@
     "file_path": "docs/mcp-directory-packets/directory-metadata.json",
     "baseline_metric": "Staged packet described unverified production rails and a version bump",
     "measured_gain": "11 offline Registry and metadata checks passed on 0.1.0, including nine rejections.",
+    "risk": "low",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "verified"
+  },
+  {
+    "code": "TYPE-02",
+    "severity": "medium",
+    "file_path": "tests/test_tab_chaos.py",
+    "baseline_metric": "87 extended mypy errors at a200999, including 12 in test_tab_chaos.py and three in test_lightning_chaos.py",
+    "measured_gain": "All 15 fixture errors removed. The remaining 72 match errors on main. All 70 assertions, four test decorators and two explicit raises are identical.",
     "risk": "low",
     "pr_branch": "release/subcent-launch-candidate-20261229",
     "status": "verified"
@@ -166,16 +176,6 @@
     "baseline_metric": "11 default mypy errors in five files on main",
     "measured_gain": "Three corrected in the fetcher. Eight remain across app, ledger, lightning_rail and tools/audit_diff.",
     "risk": "medium",
-    "pr_branch": "release/subcent-launch-candidate-20261229",
-    "status": "manual_review_only"
-  },
-  {
-    "code": "TYPE-02",
-    "severity": "medium",
-    "file_path": "tests/test_tab_chaos.py",
-    "baseline_metric": "75 diagnostics on main with --check-untyped-defs",
-    "measured_gain": "87 on candidate. Three fixed and 15 additional diagnostics in two unchanged staged test files.",
-    "risk": "low",
     "pr_branch": "release/subcent-launch-candidate-20261229",
     "status": "manual_review_only"
   }

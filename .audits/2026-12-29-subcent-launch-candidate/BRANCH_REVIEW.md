@@ -30,7 +30,7 @@ Each cell gives shared paths followed by the number with different content. All 
 |---|---|---|
 | `a3eb664` | FIX | Keep only repaired directory metadata. The facilitator, verification and spend changes require manual review. |
 | `e9a6d94` | KEEP | Deduplicate the shared loopback fixtures. |
-| `2919076` | KEEP | Retain the original HTTP assertions and failure evidence. |
+| `2919076` | FIX | Fixed fixture typing in ce479ac. Kept every assertion, decorator and explicit raise. |
 | `7005be6` | DROP | The merge only combines the feature and common fixtures. |
 | `0a5a8da` | FIX | Benchmark, keep and type-check the overlap optimization. |
 | `78658ac` | FIX | Split independent Registry checks from the deferred Base implementation. |
@@ -81,7 +81,7 @@ FIX rows marked `manual_review_only` are withheld. All other FIX rows were repai
 | `tests/test_base_chaos.py` | 2, 4 | 78658ac | FIX | manual_review_only. Depends on the deferred rail. Ran on 969f2fb. |
 | `tests/test_extract_tls_bursts.py` | 4, 5 | 0a5a8da | KEEP | All three original checks plus four redirect and address cases. |
 | `tests/test_launch_readiness.py` | 2, 4 | 78658ac | FIX | Version and identity checks, nine negative fixtures and metadata validation for this branch. |
-| `tests/test_lightning_chaos.py` | 1, 4 | 2919076 | KEEP | Copied verbatim. Two Lightning blockers remain unmasked in the launch gate. Fixture typing requires manual review. |
+| `tests/test_lightning_chaos.py` | 1, 4 | 2919076 | FIX | Named the offline hooks and scoped both method mocks to the fixture. All 37 assertions are unchanged. The same two Lightning checks fail. |
 | `tests/test_mcp_discovery.py` | 2, 4 | 78658ac | KEEP | Both strict failures block publication. |
 | `tests/test_stage2_x402_base.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
-| `tests/test_tab_chaos.py` | 1, 4 | 2919076 | KEEP | Copied verbatim. Two Lightning blockers remain unmasked in the launch gate. Fixture typing requires manual review. |
+| `tests/test_tab_chaos.py` | 1, 4 | 2919076 | FIX | Bound the four named hooks in one app fixture. All 33 assertions are unchanged. |

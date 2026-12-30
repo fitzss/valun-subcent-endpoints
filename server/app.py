@@ -1,6 +1,7 @@
 """HTTP 402 and stateless MCP front ends to the same sub-cent ledger."""
 
 import argparse
+import base64
 import os
 import re
 import secrets
@@ -52,12 +53,58 @@ def _invalid():
 
 
 class _McpError(SubcentError):
-    def __init__(self, message, rpc_code=-32600):
-        self.rpc_code = rpc_code
+    def __init__(self, message, rpc_code=-32600, *, http_status=400, **rpc_data):
         super().__init__("E_MCP_ERROR", message)
+        self.rpc_code = rpc_code
+        self.http_status = http_status
+        self.rpc_data = rpc_data
+
+    def as_dict(self):
+        return {**super().as_dict(), **self.rpc_data}
 
 
-def _mcp(body, tools):
+def _mcp_transport(method, params, headers):
+    """Check mirrored HTTP fields before looking up a tool or issuing an offer."""
+    mirrored = {}
+    for key, value in headers.items():
+        key = key.lower()
+        if key in ("mcp-protocol-version", "mcp-method", "mcp-name"):
+            if key in mirrored:
+                raise _McpError("Duplicate MCP header", -32020)
+            mirrored[key] = value
+
+    version = mirrored.get("mcp-protocol-version")
+    # The original starter clients send no per-request metadata and at most
+    # the version header. Never fall back when modern routing fields are present.
+    modern = "_meta" in params or "mcp-method" in mirrored or "mcp-name" in mirrored
+    if modern:
+        meta = params.get("_meta", {})
+        requested = meta.get("io.modelcontextprotocol/protocolVersion")
+        if (type(requested) is not str
+                or type(meta.get("io.modelcontextprotocol/clientCapabilities")) is not dict):
+            raise _McpError("Invalid MCP request metadata", -32602)
+        if version != requested or mirrored.get("mcp-method") != method:
+            raise _McpError("MCP header mismatch", -32020)
+        name = mirrored.get("mcp-name")
+        if name is not None and name.startswith("=?base64?") and name.endswith("?="):
+            try:
+                name = base64.b64decode(name[9:-2], validate=True).decode("utf-8")
+            except ValueError as exc:
+                raise _McpError("Invalid encoded MCP name", -32020) from exc
+        if method == "tools/call":
+            if type(params.get("name")) is not str:
+                raise _McpError("Invalid tool name", -32602)
+            if name != params["name"]:
+                raise _McpError("MCP name mismatch", -32020)
+        elif method in ("tools/list", "server/discover") and name is not None:
+            raise _McpError("Unexpected MCP name", -32020)
+    if version is not None and version != MCP_PROTOCOL_VERSION:
+        raise _McpError("Unsupported MCP protocol version", -32022,
+                        requested=version, supported=[MCP_PROTOCOL_VERSION])
+    return modern
+
+
+def _mcp(body, tools, headers):
     if type(body) is not dict or body.get("jsonrpc") != "2.0":
         raise SubcentError("E_MCP_ERROR", "Invalid JSON-RPC request")
     if (type(body.get("id")) not in (str, int) or type(body.get("method")) is not str
@@ -66,12 +113,14 @@ def _mcp(body, tools):
     params = body.get("params", {})
     if type(params) is not dict or type(params.get("_meta", {})) is not dict:
         raise _McpError("Invalid MCP parameters", -32602)
-    if body["method"] == "tools/list":
+    method = body["method"]
+    modern = _mcp_transport(method, params, headers)
+    if method in ("server/discover", "tools/list"):
         if params.keys() - {"_meta"}:
-            raise _McpError("Invalid tools/list parameters", -32602)
+            raise _McpError("Invalid discovery or list parameters", -32602)
         return None, None
-    if body["method"] != "tools/call":
-        raise _McpError("Unknown method", -32601)
+    if method != "tools/call":
+        raise _McpError("Unknown method", -32601, http_status=404 if modern else 400)
     if (params.keys() - {"name", "arguments", "_meta"} or type(params.get("name")) is not str
             or params["name"] not in tools or type(params.get("arguments", {})) is not dict):
         raise _McpError("Invalid tool name or arguments", -32602)
@@ -242,14 +291,21 @@ class SubcentServerApp:
             return 200, result, {"X-Valun-Proof": result["proof_fragment"],
                                  "X-Valun-Verify-Url": result["verify_url"]}
         if mcp:
-            if headers.get("MCP-Protocol-Version", MCP_PROTOCOL_VERSION) != MCP_PROTOCOL_VERSION:
-                raise SubcentError("E_MCP_ERROR", "Unsupported MCP protocol version")
-            spec, args = _mcp(body, self.tools)
+            spec, args = _mcp(body, self.tools, headers)
             ident = body["id"]
             if spec is None:
                 for tool in self.tools.values():
                     _check_spec(tool)
-                return 200, {"jsonrpc": "2.0", "id": ident, "result": {"tools": self.descriptors}}, {}
+                result = {
+                    "resultType": "complete", "ttlMs": 0, "cacheScope": "private",
+                    "_meta": {"io.modelcontextprotocol/serverInfo": {
+                        "name": "valun-subcent-endpoints", "version": SERVER_VERSION}},
+                }
+                if body["method"] == "server/discover":
+                    result.update(supportedVersions=[MCP_PROTOCOL_VERSION], capabilities={"tools": {}})
+                else:
+                    result["tools"] = self.descriptors
+                return 200, {"jsonrpc": "2.0", "id": ident, "result": result}, {}
         else:
             spec, rail = self.routes[path]
             args = body
@@ -308,6 +364,7 @@ class SubcentServerApp:
             response = result["response"]
             if mcp:
                 response = {"jsonrpc": "2.0", "id": ident, "result": {
+                    "resultType": "complete",
                     "structuredContent": response, "isError": False,
                     "content": [{"type": "text", "text": strict_jcs_bytes(response).decode()}],
                     "_meta": {
@@ -332,6 +389,7 @@ class SubcentServerApp:
         response = result["response"]
         if mcp:
             response = {"jsonrpc": "2.0", "id": ident, "result": {
+                "resultType": "complete",
                 "structuredContent": response, "isError": False,
                 "content": [{"type": "text", "text": strict_jcs_bytes(response).decode()}],
                 "_meta": {"valun_proof": result["proof_fragment"], "verify_url": result["verify_url"],
@@ -414,6 +472,8 @@ class _Handler(BaseHTTPRequestHandler):
             size = self._body_size()
             for name in ("MCP-Protocol-Version", "X-Valun-Schema-Sha256", "Idempotency-Key",
                          "X-Valun-Idempotency-Key", "X-Payment-Protocol", "X-Valun-Rail"):
+                if path == "/mcp" and name == "MCP-Protocol-Version":
+                    continue  # _mcp_transport rejects duplicates with the request ID.
                 if len(self.headers.get_all(name, [])) > 1:
                     raise _invalid()
             if path == "/stats?format=html" and self.command == "GET":
@@ -445,8 +505,11 @@ class _Handler(BaseHTTPRequestHandler):
             response = 408, _invalid().as_dict(), {}
         except Exception:
             # Never surface upstream exceptions, credentials, request data or tracebacks.
-            response = 500, {"ok": False, "error_code": "E_INTERNAL",
-                             "custody_held_micro": 0, "leaked_micro": 0}, {}
+            data = {"ok": False, "error_code": "E_INTERNAL", "custody_held_micro": 0, "leaked_micro": 0}
+            if self.path == "/mcp":
+                data = {"jsonrpc": "2.0", "id": ident, "error": {
+                    "code": -32603, "message": "Internal error", "data": data}}
+            response = 500, data, {}
         self._send(*response)
 
     do_GET = do_POST = _dispatch

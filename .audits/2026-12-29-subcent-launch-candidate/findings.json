@@ -1,5 +1,45 @@
 [
   {
+    "code": "MCP-01",
+    "severity": "high",
+    "file_path": "server/app.py",
+    "baseline_metric": "Discovery returned HTTP 400 and JSON-RPC -32601",
+    "measured_gain": "The Python origin returns HTTP 200 with the advertised version and tool capability.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "verified"
+  },
+  {
+    "code": "MCP-02",
+    "severity": "high",
+    "file_path": "server/app.py",
+    "baseline_metric": "Tool listings omitted completion and cache fields",
+    "measured_gain": "The result includes resultType, ttlMs and cacheScope. All three discovery tests pass without expected-failure markers.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "verified"
+  },
+  {
+    "code": "MCP-03",
+    "severity": "high",
+    "file_path": "server/app.py",
+    "baseline_metric": "All three successful tool calls lacked resultType",
+    "measured_gain": "All three now report complete. Input, output and delivery checks pass for every tool.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "verified"
+  },
+  {
+    "code": "MCP-04",
+    "severity": "high",
+    "file_path": "server/app.py",
+    "baseline_metric": "Eight transport failures and one internal error response failure",
+    "measured_gain": "All nine cases pass at the origin, along with the six existing request error tests. The full MCP suite passed 24 of 24 in both modes.",
+    "risk": "medium",
+    "pr_branch": "release/subcent-launch-candidate-20261229",
+    "status": "verified"
+  },
+  {
     "code": "PAY-01",
     "severity": "high",
     "file_path": "tests/test_launch_stress.py",
@@ -23,8 +63,8 @@
     "code": "TLS-01",
     "severity": "high",
     "file_path": "server/ssrf.py",
-    "baseline_metric": "64 contexts and 253.72 ms median per synthetic burst",
-    "measured_gain": "One context and 15.20 ms median, 94.01% less elapsed time for this workload. Seven TLS and boundary tests passed.",
+    "baseline_metric": "64 contexts and 303.72 ms median per synthetic burst",
+    "measured_gain": "One context and 34.42 ms median, 88.67% less elapsed time for this workload. Seven TLS and boundary tests passed.",
     "risk": "low",
     "pr_branch": "release/subcent-launch-candidate-20261229",
     "status": "verified"
@@ -110,41 +150,21 @@
     "status": "manual_review_only"
   },
   {
-    "code": "MCP-01",
+    "code": "EDGE-01",
     "severity": "high",
-    "file_path": "server/app.py",
-    "baseline_metric": "Advertises MCP 2026-07-28",
-    "measured_gain": "No fix. Discovery returned HTTP 400 and JSON-RPC -32601.",
+    "file_path": "deploy/cloudflare/worker.mjs",
+    "baseline_metric": "Direct discovery, listing and an unpaid call returned HTTP 200, 200 and 402",
+    "measured_gain": "The unchanged Worker dropped Mcp-Method and Mcp-Name. In an offline forwarding check all three requests returned HTTP 400 / -32020 at the origin.",
     "risk": "medium",
     "pr_branch": "release/subcent-launch-candidate-20261229",
     "status": "manual_review_only"
   },
   {
-    "code": "MCP-02",
+    "code": "TAB-01",
     "severity": "high",
-    "file_path": "server/app.py",
-    "baseline_metric": "Complete tool listing",
-    "measured_gain": "No fix. The list omits resultType, ttlMs and cacheScope.",
-    "risk": "medium",
-    "pr_branch": "release/subcent-launch-candidate-20261229",
-    "status": "manual_review_only"
-  },
-  {
-    "code": "MCP-03",
-    "severity": "high",
-    "file_path": "server/app.py",
-    "baseline_metric": "All three paid tool calls",
-    "measured_gain": "No fix. All three completed calls lack resultType.",
-    "risk": "medium",
-    "pr_branch": "release/subcent-launch-candidate-20261229",
-    "status": "manual_review_only"
-  },
-  {
-    "code": "MCP-04",
-    "severity": "high",
-    "file_path": "server/app.py",
-    "baseline_metric": "Transport and JSON-RPC contracts",
-    "measured_gain": "No fix. Eight transport cases and the internal-error envelope fail. Six standard request errors passed.",
+    "file_path": "tests/test_tab_chaos.py",
+    "baseline_metric": "The exact-cap and settlement race failed in the first ordinary run and passed on retry",
+    "measured_gain": "Four of five isolated runs passed. One stopped with ConnectionResetError in http.client. The cause remains open. No test or ledger change.",
     "risk": "medium",
     "pr_branch": "release/subcent-launch-candidate-20261229",
     "status": "manual_review_only"

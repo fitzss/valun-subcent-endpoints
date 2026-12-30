@@ -50,7 +50,7 @@ FIX rows marked `manual_review_only` are withheld. All other FIX rows were repai
 | `.audits/2026-12-27-endpoints-hardening/runs.json` | 1 | b872a36 | DROP | Historical evidence only. Reproduced blockers and measured this candidate separately. |
 | `.gitattributes` | 2, 4 | 78658ac | DROP | The single executable script rule no longer applies to the Python entry point. |
 | `SKILL.md` | 2, 3, 4, 6 | a3eb664 | DROP | Withhold public listings, live-rail and blanket batching claims. |
-| `deploy/cloudflare/worker.mjs` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
+| `deploy/cloudflare/worker.mjs` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld staged Base edits. The current proxy drops Mcp-Method and Mcp-Name on forwarded requests. See EDGE-01. |
 | `docs/mcp-directory-packets/directory-metadata.json` | 2, 3, 4, 6 | a3eb664 | FIX | Ported title, routes, schema pins and integer prices with a tested testnet description. |
 | `docs/mcp-directory-packets/glama.md` | 2, 3, 4, 6 | a3eb664 | DROP | Withhold public listings, live-rail and blanket batching claims. |
 | `docs/mcp-directory-packets/mcp-so.md` | 2, 3, 4, 6 | a3eb664 | DROP | Withhold public listings, live-rail and blanket batching claims. |
@@ -66,22 +66,22 @@ FIX rows marked `manual_review_only` are withheld. All other FIX rows were repai
 | `scripts/mcp-registry/server.schema.json` | 2, 4 | 78658ac | KEEP | Vendored schema and license, validated against pinned digest. |
 | `server.json` | 2, 3, 4, 6 | a3eb664 | FIX | Ported title, routes, schema pins and integer prices with a tested testnet description. |
 | `server/__init__.py` | 2, 3, 4, 6 | a3eb664 | DROP | Defer version 0.2.0. |
-| `server/app.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
+| `server/app.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only for the staged Base edits. The separately authorized MCP fix in ef22743 passes 24 origin tests. Payment and receipt logic stayed unchanged. |
 | `server/clearing_strip.py` | 2, 3, 4, 6 | a3eb664 | DROP | The new display could label an inactive Lightning rail. |
-| `server/errors.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
-| `server/ledger.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
-| `server/protocol.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
-| `server/receipts.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
+| `server/errors.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. |
+| `server/ledger.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. |
+| `server/protocol.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. |
+| `server/receipts.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. |
 | `server/ssrf.py` | 4, 5 | 0a5a8da | FIX | Kept overlap sharing, made DNS types explicit and tested the redirect limit. |
-| `server/x402_rail.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
+| `server/x402_rail.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. |
 | `smithery.yaml` | 2, 3, 4, 6 | a3eb664 | DROP | Withhold public listings, live-rail and blanket batching claims. |
-| `starter/node/crypto_core.mjs` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
+| `starter/node/crypto_core.mjs` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. |
 | `tests/chaos_support.py` | 1, 2, 4 | e9a6d94 | KEEP | One copy of handler synchronization and loopback isolation. |
 | `tests/conftest.py` | 1, 2, 4 | e9a6d94 | KEEP | One copy of handler synchronization and loopback isolation. |
 | `tests/test_base_chaos.py` | 2, 4 | 78658ac | FIX | manual_review_only. Depends on the deferred rail. Ran on 969f2fb. |
 | `tests/test_extract_tls_bursts.py` | 4, 5 | 0a5a8da | KEEP | All three original checks plus four redirect and address cases. |
 | `tests/test_launch_readiness.py` | 2, 4 | 78658ac | FIX | Version and identity checks, nine negative fixtures and metadata validation for this branch. |
 | `tests/test_lightning_chaos.py` | 1, 4 | 2919076 | FIX | Named the offline hooks and scoped both method mocks to the fixture. All 37 assertions are unchanged. The same two Lightning checks fail. |
-| `tests/test_mcp_discovery.py` | 2, 4 | 78658ac | KEEP | Both strict failures block publication. |
-| `tests/test_stage2_x402_base.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. The original test also has a blank line at EOF. |
+| `tests/test_mcp_discovery.py` | 2, 4 | 78658ac | FIX | Removed only the two obsolete strict xfail markers in 5bf699d. All 16 assertions remain. Ordinary and unmasked pytest pass all three discovery tests. |
+| `tests/test_stage2_x402_base.py` | 2, 3, 4, 6 | a3eb664 | FIX | manual_review_only. Withheld Base changes and dependent tests. |
 | `tests/test_tab_chaos.py` | 1, 4 | 2919076 | FIX | Bound the four named hooks in one app fixture. All 33 assertions are unchanged. |

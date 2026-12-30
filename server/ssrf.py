@@ -41,7 +41,7 @@ def _failed(message="Malformed or incomplete upstream response"):
     return SubcentError("E_UPSTREAM_FETCH_FAILED", message)
 
 
-def is_public_ip(ip_str: str) -> bool:
+def is_public_ip(ip_str: object) -> bool:
     if type(ip_str) is not str or "%" in ip_str:
         return False
     try:
@@ -129,7 +129,7 @@ def resolve_and_validate_public_ips(host: str, port: int = 443, *, resolver=None
     host = _validate_host(host)
     if type(port) is not int or port != 443:
         raise _blocked()
-    ips = {}
+    ips: dict[str, None] = {}
     try:
         records = (socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
                    if resolver is None else resolver(host, port))
@@ -327,7 +327,8 @@ def safe_https_fetch(
     require_int(max_redirects, name="max_redirects", allow_zero=True)
     if type(timeout_sec) not in (int, float) or not 0 < timeout_sec < math.inf:
         raise SubcentError("E_INVALID_INPUT", "Invalid fetch timeout")
-    for redirects in range(max_redirects + 1):
+    redirects = 0
+    while True:
         current, host, port, path = validate_public_https_url(url)
         ip = resolve_and_validate_public_ips(host, port, resolver=resolver)[0]
         headers = {
@@ -348,7 +349,7 @@ def safe_https_fetch(
                     "status": status, "final_url": current, "final_host": host, "resolved_ip": ip,
                     "headers": received, "body": body, "redirects": redirects,
                 }
-            if redirects == max_redirects or not received.get("location"):
+            if redirects >= max_redirects or not received.get("location"):
                 raise _failed("Invalid redirect or redirect limit exceeded")
             location = received["location"]
             _check_url_text(location)
@@ -356,6 +357,7 @@ def safe_https_fetch(
                 url = urljoin(current, location)
             except ValueError as exc:
                 raise _blocked() from exc
+            redirects += 1
         except SubcentError:
             raise
         except (OSError, ValueError, OverflowError, KeyError, TypeError, AttributeError) as exc:

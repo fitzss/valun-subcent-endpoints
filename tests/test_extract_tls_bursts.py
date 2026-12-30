@@ -10,6 +10,23 @@ from server import ssrf
 from server.errors import SubcentError
 
 
+@pytest.mark.parametrize("limit", [0, 1, 3])
+def test_redirect_budget_counts_only_followed_redirects(limit):
+    dial = Mock(return_value=(302, {"Location": "/next"}, b""))
+    with pytest.raises(SubcentError, match="E_UPSTREAM_FETCH_FAILED"):
+        ssrf.safe_https_fetch("https://example.org", resolver=lambda *_: ["1.1.1.1"],
+                              connect_fn=dial, max_redirects=limit)
+    assert dial.call_count == limit + 1
+
+
+def test_non_text_dns_answer_aborts_before_dial():
+    dial = Mock(side_effect=AssertionError("unexpected socket"))
+    records = ["1.1.1.1", (None, None, None, None, (16843009, 443))]
+    with pytest.raises(SubcentError, match="E_SSRF_BLOCKED"):
+        ssrf.safe_https_fetch("https://example.org", resolver=lambda *_: records, connect_fn=dial)
+    dial.assert_not_called()
+
+
 def test_overlapping_fetches_use_one_context_and_independent_sockets():
     # The mock handshake blocks until all 64 hosts have a separate pinned socket.
     for fail_one in (True, False):

@@ -50,8 +50,6 @@ def assert_complete(result):
     assert result["cacheScope"] in ("public", "private")
 
 
-@pytest.mark.xfail(strict=True, raises=DiscoveryUnsupported,
-                   reason="manual_review_only: server/app.py rejects server/discover")
 def test_server_discover():
     status, reply = rpc("server/discover")
     if status == 400 and reply["error"]["code"] == -32601:
@@ -77,8 +75,6 @@ def test_tools_list_with_per_request_metadata(tool_list):
     assert {tool["name"] for tool in tool_list["tools"]} == set(TOOLS_BY_NAME)
 
 
-@pytest.mark.xfail(strict=True, raises=MissingListMetadata,
-                   reason="manual_review_only: server/app.py returns only tools in the list result")
 def test_tools_list_cache_metadata(tool_list):
     if set(tool_list) == {"tools"}:
         raise MissingListMetadata("tools/list omitted resultType, ttlMs and cacheScope")

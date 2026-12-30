@@ -16,6 +16,13 @@ EXTRACT = TOOLS_BY_NAME["extract"]
 PRICE = EXTRACT.price_micro_usd
 
 
+def tab_app(ledger: ClearingLedger) -> SubcentServerApp:
+    return SubcentServerApp(
+        ledger, resolver=HOOKS["resolver"], connect_fn=HOOKS["connect_fn"],
+        dns_transport=HOOKS["dns_transport"], tls_probe_fn=HOOKS["tls_probe_fn"],
+    )
+
+
 def headers(client, seq):
     signed = client.sign_call(endpoint=EXTRACT.path, tool_name=EXTRACT.name, seq=seq,
                               amount_micro=PRICE, schema_sha256=EXTRACT.schema_sha256)
@@ -45,7 +52,7 @@ def test_stats_during_exact_cap_race_and_settlement(tmp_path):
     client = TabClient(tab_cap_micro=limit * PRICE)
     signed = [headers(client, i + 1) for i in range(CLIENTS)]
     db = tmp_path / "tabs.db"
-    with ClearingLedger(db) as ledger, serving(SubcentServerApp(ledger, **HOOKS)) as server:
+    with ClearingLedger(db) as ledger, serving(tab_app(ledger)) as server:
         def send(i):
             if i % 5 == 0:
                 return request(server, "/stats")
@@ -79,7 +86,7 @@ def test_stats_during_exact_cap_race_and_settlement(tmp_path):
             assert data["calls_count"] == limit and data["total_micro"] == limit * PRICE
             assert data["proof_fragment"] == head["X-Valun-Proof"]
 
-    with ClearingLedger(db) as ledger, serving(SubcentServerApp(ledger, **HOOKS)) as server:
+    with ClearingLedger(db) as ledger, serving(tab_app(ledger)) as server:
         assert request(server, "/v1/tabs/settle", tab)[2] == settled[0][2]
         status, _, data = request(server, EXTRACT.path, ARGS["extract"], signed[0])
         assert (status, data["error_code"]) == (409, "E_TAB_CLOSED")
@@ -92,7 +99,7 @@ def test_one_charge_for_replayed_sequence_or_retried_action(rail):
     client = TabClient(rail=rail)
     retry = rail == "x402"
     signed = [headers(client, seq) for seq in range(1, (CLIENTS if retry else 1) + 1)]
-    with ClearingLedger(":memory:") as ledger, serving(SubcentServerApp(ledger, **HOOKS)) as server:
+    with ClearingLedger(":memory:") as ledger, serving(tab_app(ledger)) as server:
         def send(i):
             head = {**signed[i if retry else 0], "Idempotency-Key": "stable-action"}
             return request(server, EXTRACT.path, ARGS["extract"], head)
@@ -116,7 +123,7 @@ def test_one_charge_for_replayed_sequence_or_retried_action(rail):
 def test_invalid_delivery_burst_does_not_consume_voucher():
     signed = headers(TabClient(tab_cap_micro=PRICE), 1)
     broken = replace(EXTRACT, execute=lambda args, **hooks: {"schema_sha256": EXTRACT.schema_sha256})
-    with ClearingLedger(":memory:") as ledger, serving(SubcentServerApp(ledger, **HOOKS)) as server:
+    with ClearingLedger(":memory:") as ledger, serving(tab_app(ledger)) as server:
         server.app.routes = {**server.app.routes, EXTRACT.path: (broken, "")}
         for status, head, body in burst(server, lambda _: request(server, EXTRACT.path, ARGS["extract"], signed)):
             assert (status, body["error_code"]) == (422, "E_DELIVERY_SCHEMA_MISMATCH")

@@ -19,11 +19,17 @@ from test_wave_a_l402 import DOMAIN, EXTRACT, parse_l402_www_auth
 @contextmanager
 def lightning(*, hold=False, broken=False):
     backend = MockLightningBackend(hold_invoice=hold)
-    backend.settle_invoice = Mock(wraps=backend.settle_invoice)
-    backend.cancel_invoice = Mock(wraps=backend.cancel_invoice)
     execute = Mock(return_value={"broken": True}) if broken else Mock(wraps=EXTRACT.execute)
-    with ClearingLedger(":memory:", benchmark_pubkeys=[]) as ledger:
-        app = SubcentServerApp(ledger, ln_backend=backend, btc_usd_price=100_000, **HOOKS)
+    with (
+        patch.object(backend, "settle_invoice", Mock(wraps=backend.settle_invoice)),
+        patch.object(backend, "cancel_invoice", Mock(wraps=backend.cancel_invoice)),
+        ClearingLedger(":memory:", benchmark_pubkeys=[]) as ledger,
+    ):
+        app = SubcentServerApp(
+            ledger, ln_backend=backend, btc_usd_price=100_000,
+            resolver=HOOKS["resolver"], connect_fn=HOOKS["connect_fn"],
+            dns_transport=HOOKS["dns_transport"], tls_probe_fn=HOOKS["tls_probe_fn"],
+        )
         app.routes = {**app.routes, EXTRACT.path: (replace(EXTRACT, execute=execute), "")}
         with serving(app) as server:
             yield server, backend, execute

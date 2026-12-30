@@ -21,6 +21,8 @@ CLIENTS = 64
 
 
 class FakeSocket:
+    host: str
+
     def __init__(self, family, kind):
         assert (family, kind) == (socket.AF_INET, socket.SOCK_STREAM)
         self.wire = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")

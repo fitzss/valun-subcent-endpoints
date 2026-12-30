@@ -31,8 +31,11 @@ BAD_INPUTS = {
 
 @pytest.fixture
 def origin():
-    with ClearingLedger(":memory:") as ledger, serving(SubcentServerApp(ledger, **HOOKS)) as server:
-        yield server
+    with ClearingLedger(":memory:") as ledger:
+        app = SubcentServerApp(ledger, resolver=HOOKS["resolver"], connect_fn=HOOKS["connect_fn"],
+                               dns_transport=HOOKS["dns_transport"], tls_probe_fn=HOOKS["tls_probe_fn"])
+        with serving(app) as server:
+            yield server
 
 
 def envelope(method, version=MCP_PROTOCOL_VERSION, **params):

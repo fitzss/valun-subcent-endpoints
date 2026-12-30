@@ -82,7 +82,7 @@ def test_concurrent_dual_rail_replays_and_private_snapshots():
                     return redeem(server, f"L402 {macaroon}:hold")
                 return request(server, EXTRACT.path, {"url": url}, voucher)
 
-            outcomes = Counter()
+            outcomes: Counter[tuple[str, int]] = Counter()
             replies = burst(server, send)
             for role, (status, head, _) in zip(roles, replies, strict=True):
                 if role == "l402" and status == 200:
@@ -147,6 +147,8 @@ def test_overlapping_partial_tls_reads(monkeypatch):
     gate = threading.Barrier(16, timeout=10)
 
     class PartialSocket(FakeSocket):
+        width: int
+
         def recv_into(self, buf):
             return self.wire.readinto(memoryview(buf)[:self.width])
 
@@ -171,13 +173,16 @@ def test_overlapping_partial_tls_reads(monkeypatch):
             return tcp
 
     def fetch(i):
-        options = {"resolver": lambda *_: ["1.1.1.1"], "max_bytes": 7 if i % 3 == 2 else 8}
+        limit = 7 if i % 3 == 2 else 8
         url = f"https://{i}.example.org/"
+        def perform():
+            return ssrf.safe_https_fetch(url, resolver=lambda *_: ["1.1.1.1"], max_bytes=limit)
+
         if i % 3 == 0:
-            assert ssrf.safe_https_fetch(url, **options)["body"] == str(SEED + i).encode()
+            assert perform()["body"] == str(SEED + i).encode()
         else:
             with pytest.raises(SubcentError, match="E_UPSTREAM_FETCH_FAILED"):
-                ssrf.safe_https_fetch(url, **options)
+                perform()
 
     monkeypatch.setattr(ssrf.socket, "socket", PartialSocket)
     monkeypatch.setattr(ssrf.ssl, "create_default_context", Context)

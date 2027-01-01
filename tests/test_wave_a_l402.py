@@ -208,7 +208,7 @@ PHOENIXD_FEATURE_PROFILE = (8, 14, 17, 49, 149)
 
 
 def test_phoenixd_feature_bit_profile_and_strict_rejections():
-    """Live phoenixd feature bits pass standard L402; AMP/keysend/hold-MPP/zero-amt/wrong-msat/<120s fail."""
+    """Live phoenixd feature bits pass standard L402; LND hold allows optional bit 17 and rejects bit 16/AMP/keysend."""
     sample_parsed = parse_bolt11(PHOENIXD_SAMPLE_MAINNET_INVOICE, allow_zero_amount=False)
     assert sample_parsed.network == "bc"
     assert sample_parsed.amount_msat == 40_000_000
@@ -216,7 +216,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
     sample_ph_hex = sample_parsed.payment_hash.hex()
     sample_now = sample_parsed.timestamp + 10
 
-    # Standard non-hold providers accept the real phoenixd mainnet invoice
+    # Standard non-hold providers accept the real phoenixd mainnet invoice (24h expiry fixture)
     for provider in ("phoenixd", "lnbits", "lnd"):
         parsed, rail = validate_l402_bolt11(
             PHOENIXD_SAMPLE_MAINNET_INVOICE,
@@ -227,20 +227,35 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
             expected_network="bc",
             expected_payment_rail="l402-mainnet",
             now_sec=sample_now,
+            max_expiry_sec=sample_parsed.expiry,
         )
         assert parsed.feature_bits == frozenset(PHOENIXD_FEATURE_PROFILE)
         assert rail == "l402-mainnet"
 
-    # Hold-invoice mode strictly rejects the phoenixd invoice because of basic_mpp bit 17
-    with pytest.raises(SubcentError, match="forbidden feature bits"):
-        validate_l402_bolt11(
-            PHOENIXD_SAMPLE_MAINNET_INVOICE,
-            expected_amount_sats=40_000,
-            expected_payment_hash_hex=sample_ph_hex,
-            provider_name="lnd",
-            hold_invoice=True,
-            now_sec=sample_now,
-        )
+    # LND hold-invoice mode allows optional basic_mpp bit 17 (real LND sets bit 17 on every hold
+    # invoice, with single-HTLC accounting enforced at lookup), while non-LND hold providers fail closed.
+    hold_parsed, hold_rail = validate_l402_bolt11(
+        PHOENIXD_SAMPLE_MAINNET_INVOICE,
+        expected_amount_sats=40_000,
+        expected_payment_hash_hex=sample_ph_hex,
+        provider_name="lnd",
+        hold_invoice=True,
+        now_sec=sample_now,
+        max_expiry_sec=sample_parsed.expiry,
+    )
+    assert hold_parsed.feature_bits == frozenset(PHOENIXD_FEATURE_PROFILE)
+    assert hold_rail == "l402-mainnet"
+    for non_lnd_provider in ("phoenixd", "lnbits", "mock"):
+        with pytest.raises(SubcentError, match="forbidden feature bits"):
+            validate_l402_bolt11(
+                PHOENIXD_SAMPLE_MAINNET_INVOICE,
+                expected_amount_sats=40_000,
+                expected_payment_hash_hex=sample_ph_hex,
+                provider_name=non_lnd_provider,
+                hold_invoice=True,
+                now_sec=sample_now,
+                max_expiry_sec=sample_parsed.expiry,
+            )
 
     # Corrupted Bech32 checksum strictly rejected
     bad_checksum = PHOENIXD_SAMPLE_MAINNET_INVOICE[:-1] + ("q" if PHOENIXD_SAMPLE_MAINNET_INVOICE[-1] != "q" else "p")
@@ -251,6 +266,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
             expected_payment_hash_hex=sample_ph_hex,
             provider_name="phoenixd",
             now_sec=sample_now,
+            max_expiry_sec=sample_parsed.expiry,
         )
 
     # Wrong network strictly rejected
@@ -262,6 +278,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
             provider_name="phoenixd",
             expected_network="tb",
             now_sec=sample_now,
+            max_expiry_sec=sample_parsed.expiry,
         )
 
     # Remaining expiry < 120s strictly rejected; exact 120s passes
@@ -272,6 +289,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
             expected_payment_hash_hex=sample_ph_hex,
             provider_name="phoenixd",
             now_sec=sample_parsed.expires_at - 119,
+            max_expiry_sec=sample_parsed.expiry,
         )
     validate_l402_bolt11(
         PHOENIXD_SAMPLE_MAINNET_INVOICE,
@@ -279,6 +297,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
         expected_payment_hash_hex=sample_ph_hex,
         provider_name="phoenixd",
         now_sec=sample_parsed.expires_at - 120,
+        max_expiry_sec=sample_parsed.expiry,
     )
 
     now = int(time.time())
@@ -296,14 +315,21 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
                 provider_name=provider, hold_invoice=False, expected_network="bc", now_sec=now,
             )
             assert parsed.amount_msat == 3000 and rail == "l402-mainnet"
-        # Hold-invoice mode strictly rejects both basic_mpp bits 16 and 17
-        with pytest.raises(SubcentError, match="forbidden feature bits"):
-            validate_l402_bolt11(
+        # LND hold-invoice mode strictly rejects required basic_mpp (bit 16) while allowing optional bit 17
+        if mpp_bit == 16:
+            with pytest.raises(SubcentError, match="forbidden feature bits"):
+                validate_l402_bolt11(
+                    inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
+                    provider_name="lnd", hold_invoice=True, now_sec=now,
+                )
+        else:
+            hold_parsed, hold_rail = validate_l402_bolt11(
                 inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
-                provider_name="lnd", hold_invoice=True, now_sec=now,
+                provider_name="lnd", hold_invoice=True, expected_network="bc", now_sec=now,
             )
+            assert hold_parsed.amount_msat == 3000 and hold_rail == "l402-mainnet"
 
-    # AMP (30/31) and keysend (54/55) are ALWAYS rejected even on standard phoenixd/lnbits/lnd
+    # AMP (30/31) and keysend (54/55) are ALWAYS rejected on standard L402 and LND hold invoices
     for bad_bit in (30, 31, 54, 55):
         bad_inv = encode_test_bolt11(
             payment_hash=ph, timestamp=now, network="bc", amount_sats=3, expiry=600,
@@ -315,6 +341,11 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
                     bad_inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
                     provider_name=provider, hold_invoice=False, now_sec=now,
                 )
+        with pytest.raises(SubcentError, match="forbidden feature bits"):
+            validate_l402_bolt11(
+                bad_inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
+                provider_name="lnd", hold_invoice=True, now_sec=now,
+            )
 
     # Zero-amount invoice with phoenixd bits strictly rejected
     zero_amt = encode_test_bolt11(
@@ -603,28 +634,33 @@ def test_lnd_adapter_hold_invoice_mainnet_cancel_and_settle():
                     200,
                     {
                         "identity_pubkey": "02" + "11" * 32,
-                        "version": "0.18.0-beta",
+                        "version": "0.18.3-beta commit=v0.18.3-beta",
                         "block_height": 870000,
                         "synced_to_chain": True,
                         "synced_to_graph": True,
                         "chains": [{"chain": "bitcoin", "network": "mainnet"}],
-                        "has_list_accepted_htlcs": True,
-                        "has_hold_invoices": True,
                     },
                 )
             if self.path.startswith("/v2/invoices/lookup"):
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                ph = qs["payment_hash"][0]
-                rec = invoices[ph]
+                raw_ph = qs["payment_hash"][0]
+                assert "+" not in raw_ph and "/" not in raw_ph
+                ph_bytes = base64.urlsafe_b64decode(raw_ph + "=" * (-len(raw_ph) % 4))
+                assert len(ph_bytes) == 32
+                ph = ph_bytes.hex()
+                rec = invoices.get(ph)
+                if rec is None:
+                    return self._send_json(404, {"code": 5, "message": "unable to locate invoice", "details": []})
                 events.append(f"lookup:{ph[:8]}")
                 return self._send_json(
                     200,
                     {
+                        "r_hash": base64.b64encode(ph_bytes).decode("ascii"),
                         "state": rec["state"],
                         "value_msat": str(rec["amount_msat"]),
                         "payment_request": rec["bolt11"],
                         "htlcs": (
-                            [{"chan_id": "1", "htlc_index": 0, "amt_msat": rec["amount_msat"],
+                            [{"chan_id": "1", "htlc_index": "0", "amt_msat": str(rec["amount_msat"]),
                               "accept_height": 870000, "expiry_height": 870200, "state": "ACCEPTED"}]
                             if rec["state"] == "ACCEPTED"
                             else []
@@ -639,6 +675,7 @@ def test_lnd_adapter_hold_invoice_mainnet_cancel_and_settle():
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if self.path == "/v2/invoices/hodl":
+                assert "value" not in body, "LND rejects conflicting value + value_msat"
                 ph_bytes = base64.b64decode(body["hash"])
                 amt_msat = int(body["value_msat"])
                 now = int(time.time())
@@ -651,7 +688,7 @@ def test_lnd_adapter_hold_invoice_mainnet_cancel_and_settle():
                 return self._send_json(200, {"payment_request": bolt11})
             if self.path == "/v2/invoices/cancel":
                 ph_hex = base64.b64decode(body["payment_hash"]).hex()
-                invoices[ph_hex]["state"] = "CANCELLED"
+                invoices[ph_hex]["state"] = "CANCELED"
                 events.append(f"cancel:{ph_hex[:8]}")
                 return self._send_json(200, {})
             if self.path == "/v2/invoices/settle":
@@ -688,7 +725,7 @@ def test_lnd_adapter_hold_invoice_mainnet_cancel_and_settle():
                     )
                     assert st_fail == 422 and h_fail["X-Valun-Hold-Cancelled"] == "1"
                     assert f"cancel:{ph1[:8]}" in events
-                    assert invoices[ph1]["state"] == "CANCELLED"
+                    assert invoices[ph1]["state"] == "CANCELED"
                 finally:
                     app.routes = {**app.routes, AUDIT.path: orig}
 

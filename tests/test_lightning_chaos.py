@@ -11,7 +11,7 @@ from server._valun_loader import parse_bolt11
 from server.app import SubcentServerApp
 from server.errors import SubcentError
 from server.ledger import ClearingLedger
-from server.lightning_rail import MockLightningBackend
+from server.lightning_rail import DEFAULT_L402_PAID_GRACE_SEC, MockLightningBackend
 from test_wave2 import ARGS, HOOKS
 from test_wave_a_l402 import DOMAIN, EXTRACT, parse_l402_www_auth
 
@@ -118,22 +118,63 @@ def test_rejected_lightning_credentials_never_consume_invoice():
 def test_expired_at_exact_invoice_deadline():
     with lightning() as (server, backend, execute):
         payment_hash, macaroon, invoice = challenge(server)
-        auth = f"L402 {macaroon}:{backend.simulate_pay(payment_hash)}"
-        with patch("server.lightning_rail.time") as clock:
-            clock.time_ns.return_value = parse_bolt11(invoice).expires_at * 1_000_000_000
-            for status, headers, data in burst(server, lambda _: redeem(server, auth)):
+        expires_at = parse_bolt11(invoice).expires_at
+        preimage = backend.simulate_pay(payment_hash)
+        bad_auth = f"L402 {macaroon}:{'00' * 32}"
+        paid_auth = f"L402 {macaroon}:{preimage}"
+
+        # Unpaid/invalid preimage at exact expires_at is strictly rejected with 401.
+        with (
+            patch("server.lightning_rail.time") as rail_clock,
+            patch("server.ledger.time") as ledger_clock,
+        ):
+            rail_clock.time_ns.return_value = expires_at * 1_000_000_000
+            ledger_clock.time_ns.return_value = expires_at * 1_000_000_000
+            for status, headers, data in burst(server, lambda _: redeem(server, bad_auth)):
                 assert (status, data["error_code"]) == (401, "E_L402_INVALID")
                 assert "expired" in data["message"] and "X-Valun-Proof" not in headers
         assert execute.call_count == 0
         accounting(server)
+
+        # Paid preimage past the bounded post-expiry grace window is strictly rejected with 401.
+        past_grace_ns = (expires_at + DEFAULT_L402_PAID_GRACE_SEC + 1) * 1_000_000_000
+        with (
+            patch("server.lightning_rail.time") as rail_clock,
+            patch("server.ledger.time") as ledger_clock,
+        ):
+            rail_clock.time_ns.return_value = past_grace_ns
+            ledger_clock.time_ns.return_value = past_grace_ns
+            for status, headers, data in burst(server, lambda _: redeem(server, paid_auth)):
+                assert (status, data["error_code"]) == (401, "E_L402_INVALID")
+                assert "expired" in data["message"] and "X-Valun-Proof" not in headers
+        assert execute.call_count == 0
+        accounting(server)
+
+        # Paid preimage arriving at exact expires_at (F-HIGH-05 grace window) honors redemption once!
+        with (
+            patch("server.lightning_rail.time") as rail_clock,
+            patch("server.ledger.time") as ledger_clock,
+        ):
+            rail_clock.time_ns.return_value = expires_at * 1_000_000_000
+            ledger_clock.time_ns.return_value = expires_at * 1_000_000_000
+            results = burst(server, lambda _: redeem(server, paid_auth))
+        assert sum(status == 200 for status, _, _ in results) == 1
+        assert sum(status == 409 for status, _, _ in results) == CLIENTS - 1
+        for status, headers, data in results:
+            if status == 200:
+                assert headers["X-Valun-Proof"].startswith("v1z.")
+                assert headers["X-Valun-Payment-Hash"] == payment_hash
+            else:
+                assert (status, data["error_code"]) == (409, "E_L402_REPLAY")
+                assert "X-Valun-Proof" not in headers
+        assert execute.call_count == 1
+        accounting(server, paid=1, replays=CLIENTS - 1)
 
 
 class UnconfirmedCancellation(AssertionError):
     pass
 
 
-@pytest.mark.xfail(strict=True, raises=UnconfirmedCancellation,
-                   reason="manual_review_only: a failed hold cancellation is reported as confirmed")
 def test_cancel_rpc_failure_does_not_claim_success():
     with lightning(hold=True, broken=True) as (server, backend, execute):
         payment_hash, macaroon, _ = challenge(server)

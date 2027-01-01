@@ -293,7 +293,7 @@ def test_public_snapshots_and_strip(origin):
         assert latest["bundle"] == decoded
         status, h, page = request(origin, "/")
         assert status == 200 and h.get_content_type() == "text/html"
-        assert h["Content-Security-Policy"] == "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
+        assert h["Content-Security-Policy"] == "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         assert not re.search(r"<(?:script|link)\b|@import|url\(['\"]?https://", page, re.I)
         for marker in ("Dichroic Clearing Strip", "#040509", "blur(18px)", "#2EE6D6", "#7B61FF",
                        "#FF4D9D", "#FF914D", "#FFFFFF", "Δ = 0", '<a href="/stats">/stats</a>',

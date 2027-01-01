@@ -9,7 +9,7 @@ const tools = [
 }))
 const limit = 262144
 const version = '2026-07-28'
-const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
+const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 const zero = {custody_held_micro:0,leaked_micro:0}
 const blocked = v => typeof v === 'string' && /mainnet|^eip155:0*1$|^bip122:000000000019d6689c085ae165831e93$/i.test(v)
 const json = (body,status=200,headers={}) => Response.json(body,{status,headers})
@@ -17,6 +17,8 @@ const error = (error_code,status) => json({ok:false,error_code,...zero},status)
 const forwarded = ['accept','content-type','mcp-protocol-version','idempotency-key','payment-signature',
   'x-payment-protocol','x-valun-rail','x-valun-idempotency-key',
   'authorization','x-mpp-session-id','x-valun-tab-id','x-valun-seq','x-valun-voucher','x-valun-schema-sha256']
+
+const upstreamResponses = new WeakMap()
 
 function secure(response) {
   const headers = new Headers(response.headers)
@@ -33,7 +35,9 @@ function secure(response) {
   headers.set('X-Valun-Custody-Micro','0')
   headers.set('Cache-Control','no-store')
   headers.set('Content-Security-Policy',csp)
-  return new Response(response.body,{status:response.status,headers})
+  const out = new Response(response.body,{status:response.status,headers})
+  upstreamResponses.set(out,response)
+  return out
 }
 
 // The challenge fields are ASCII. Sort keys to match the origin's canonical envelopes.
@@ -142,14 +146,22 @@ async function route(req,env,send) {
     }
     const hasPayment = ['payment-signature','authorization','x-valun-voucher','x-mpp-session-id',
       'x-valun-tab-id','x-valun-seq'].some(name=>h.has(name))
-    const wantsL402 = path.startsWith('/v1/l402/') || h.get('x-valun-rail')?.toLowerCase() === 'l402' ||
-      h.get('x-payment-protocol')?.toLowerCase() === 'l402'
+    const requestedRail = h.get('x-valun-rail')?.trim().toLowerCase() ?? ''
+    if (!settle && requestedRail && !['l402','x402','mpp','valun_tab','mcp'].includes(requestedRail))
+      return error('E_HTTP402_INVALID',400)
+    const requestedProtocol = h.get('x-payment-protocol')?.trim().toLowerCase() ?? ''
+    const routeRail = path.startsWith('/v1/l402/') ? 'l402' : path.startsWith('/v1/mpp/') ? 'mpp' : path.startsWith('/v1/x402/') ? 'x402' : ''
+    if (!settle && routeRail && (
+      ((requestedRail === 'l402' || requestedProtocol === 'l402') && routeRail !== 'l402') ||
+      ((requestedRail === 'mpp' || requestedProtocol === 'mpp') && routeRail !== 'mpp')
+    )) return error('E_HTTP402_INVALID',400)
+    const wantsL402 = routeRail === 'l402' || requestedRail === 'l402' || requestedProtocol === 'l402'
     if (tool && !hasPayment && !wantsL402 && env.EDGE_FAST_402 !== '0') {
       const pin = h.get('x-valun-schema-sha256')
       if (pin !== null && pin !== tool.annotations.schema_sha256 && !(mcp && pin === tool.descriptor_sha256))
         return error('E_SCHEMA_DRIFT',409)
       const id = typeof data?.id === 'string' || Number.isSafeInteger(data?.id) ? data.id : null
-      const mpp = path.startsWith('/v1/mpp/') || h.get('x-payment-protocol')?.toLowerCase() === 'mpp'
+      const mpp = routeRail === 'mpp' || requestedProtocol === 'mpp' || requestedRail === 'mpp'
       return offer(tool,network,url.origin+path,mcp,id,mpp)
     }
   }

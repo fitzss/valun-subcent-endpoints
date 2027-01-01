@@ -275,15 +275,58 @@ export function encodeProofFragment(bundle,{compress=true}={}) {
   check(f.length <= 98304,'E_FRAGMENT_TOO_LARGE')
   return f
 }
+const hostLabelRe = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+function isValidHttpPrefix(before) {
+  if (!/^https?:\/\//i.test(before)) return false
+  if (!/^[\x21-\x7e]+$/.test(before) || before.includes('\\')) return false
+  const rest = before.slice(before.indexOf('://') + 3)
+  const auth = rest.split(/[/?]/, 1)[0]
+  if (!auth || auth.includes('@')) return false
+  let parsed
+  try { parsed = new URL(before) } catch { return false }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname || parsed.hash) return false
+  let portPart = ''
+  if (auth.startsWith('[')) {
+    const end = auth.indexOf(']')
+    if (end < 0 || auth.slice(1, end).includes('%')) return false
+    portPart = auth.slice(end + 1)
+  } else {
+    if (auth.includes('[') || auth.includes(']')) return false
+    const colon = auth.indexOf(':')
+    const hostInner = colon < 0 ? auth : auth.slice(0, colon)
+    portPart = colon < 0 ? '' : auth.slice(colon)
+    if (!hostInner || hostInner.length > 253) return false
+    const labels = hostInner.split('.')
+    if (!labels.every(l => hostLabelRe.test(l))) return false
+    const last = labels[labels.length - 1]
+    if (/^[0-9]+$/.test(last) || /^0x[0-9a-f]+$/i.test(last)) {
+      if (labels.length !== 4 || !labels.every(l => /^(?:0|[1-9][0-9]{0,2})$/.test(l) && Number(l) <= 255))
+        return false
+    }
+  }
+  if (portPart) {
+    if (!/^:[1-9][0-9]{0,4}$/.test(portPart)) return false
+    const port = Number(portPart.slice(1))
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false
+  }
+  return true
+}
 function fragment(raw) {
   check(typeof raw === 'string' && raw.length <= 100352,'E_FRAGMENT_FORMAT')
   const [before, after, ...extra] = raw.split('#')
   const query = before.slice(before.indexOf('?')+1).replace(/%([a-f\d]{2})/gi,(_,s)=>String.fromCharCode(parseInt(s,16)))
   check(!before.includes('?') || !/(?:^|[&;?])proof=/i.test(query),'E_QUERY_LEAK_FORBIDDEN')
   check(!extra.length && raw === raw.trim() && !/[\p{C}]/u.test(raw),'E_FRAGMENT_FORMAT')
-  const f = (after ?? before).replace(/^proof=/,'')
+  let f
+  if (after === undefined) {
+    f = before
+  } else {
+    check(before === '' || isValidHttpPrefix(before),'E_FRAGMENT_FORMAT')
+    check(after.startsWith('proof='),'E_FRAGMENT_FORMAT')
+    f = after.slice(6)
+  }
   check(f.length <= 98304,'E_FRAGMENT_TOO_LARGE')
-  check(/^v1[zj]\.[\w-]+$/.test(f),'E_FRAGMENT_FORMAT')
+  check(/^v1[zj]\.[A-Za-z0-9_-]+$/.test(f),'E_FRAGMENT_FORMAT')
   return f
 }
 export function decodeProofFragment(raw) {
@@ -389,10 +432,17 @@ export function verifyVoucher(v,expected) {
   return {...v}
 }
 
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER)
+const toSafeInt = x => (x >= -MAX_SAFE && x <= MAX_SAFE) ? Number(x) : x
 export function feeMetrics(calls,tickets) {
-  const saved = Math.max(0,calls-tickets)
-  return {fees_saved_vs_card_30c_micro:saved*300000,fees_saved_vs_mpp_50c_micro:saved*500000,
-    gross_card_30c_floor_avoided_micro:calls*300000,gross_mpp_50c_floor_avoided_micro:calls*500000}
+  check(uint(calls) && uint(tickets))
+  const c = BigInt(calls), t = BigInt(tickets), saved = c > t ? c - t : 0n
+  return {
+    fees_saved_vs_card_30c_micro:toSafeInt(saved*300000n),
+    fees_saved_vs_mpp_50c_micro:toSafeInt(saved*500000n),
+    gross_card_30c_floor_avoided_micro:toSafeInt(c*300000n),
+    gross_mpp_50c_floor_avoided_micro:toSafeInt(c*500000n)
+  }
 }
 const common = ['unit','custody_held_micro','leaked_micro']
 const tab = [...common,'tab_id_sha256','calls_count','total_micro','tab_cap_micro']
@@ -403,32 +453,36 @@ const metrics = ['gross_micro_calls','gross_volume_micro','tabs_open','tabs_sett
   'valun_per_call_fee_micro','effective_settlement_tickets']
 const bundleCheck = ok => check(ok,'E_BUNDLE_FORMAT')
 function checkFees(p,n,t) {
-  for (const [k,v] of Object.entries(feeMetrics(n,t))) bundleCheck(uint(v) && p[k] === v)
+  for (const [k,v] of Object.entries(feeMetrics(n,t)))
+    bundleCheck(uint(p[k]) && uint(v) && BigInt(p[k]) === BigInt(v))
 }
 function checkTelemetry(p) {
   bundleCheck(fields(p,[...common,...metrics,...fees,'calls_by_endpoint','calls_by_protocol','batch_compression']))
   bundleCheck(metrics.every(k=>uint(p[k])))
-  const {gross_micro_calls:n,tabs_settled:s,calls_batched_total:b,tabs_open:o} = p
-  let volume = 0
+  const n = BigInt(p.gross_micro_calls), s = BigInt(p.tabs_settled),
+    b = BigInt(p.calls_batched_total), o = BigInt(p.tabs_open)
+  let volume = 0n
   for (const [counts,allowed] of [[p.calls_by_endpoint,Object.keys(prices)],[p.calls_by_protocol,protocols]]) {
     bundleCheck(object(counts))
-    let total = 0
+    let total = 0n
     for (const [k,v] of Object.entries(counts)) {
       bundleCheck(allowed.includes(k) && uint(v))
-      total += v
-      if (prices[k]) volume += prices[k]*v
+      const count = BigInt(v)
+      total += count
+      if (Object.hasOwn(prices,k)) volume += BigInt(prices[k])*count
     }
     bundleCheck(total === n)
   }
-  const l402Calls = p.calls_by_protocol.l402 ?? 0
+  const l402Calls = Object.hasOwn(p.calls_by_protocol,'l402') ? BigInt(p.calls_by_protocol.l402) : 0n
   const tabCalls = n - l402Calls
-  bundleCheck(tabCalls >= 0 && p.gross_volume_micro === volume && s <= b && b <= Math.min(tabCalls,s*1000000) &&
-    o <= tabCalls-b && tabCalls-b <= o*1000000)
-  bundleCheck(p.batch_compression === b+' -> '+s && p.effective_settlement_tickets === o+s+l402Calls &&
-    p.valun_per_call_fee_micro === 0)
-  checkFees(p,n,o+s+l402Calls)
-  bundleCheck(p.card_30c_floor_micro === p.gross_card_30c_floor_avoided_micro &&
-    p.mpp_50c_floor_micro === p.gross_mpp_50c_floor_avoided_micro)
+  const tickets = o + s + l402Calls
+  bundleCheck(tabCalls >= 0n && BigInt(p.gross_volume_micro) === volume && s <= b &&
+    b <= tabCalls && b <= s*1000000n && o <= tabCalls-b && tabCalls-b <= o*1000000n)
+  bundleCheck(p.batch_compression === b+' -> '+s && BigInt(p.effective_settlement_tickets) === tickets &&
+    BigInt(p.valun_per_call_fee_micro) === 0n)
+  checkFees(p,n,tickets)
+  bundleCheck(BigInt(p.card_30c_floor_micro) === BigInt(p.gross_card_30c_floor_avoided_micro) &&
+    BigInt(p.mpp_50c_floor_micro) === BigInt(p.gross_mpp_50c_floor_avoided_micro))
 }
 const l402Hashes = ['payment_hash','input_sha256','output_sha256','schema_sha256']
 function checkL402(p) {
@@ -439,8 +493,8 @@ function checkL402(p) {
   bundleCheck(l402PaymentRails.includes(p.payment_rail) && typeof p.hold_invoice === 'boolean')
   bundleCheck(uint(p.amount_micro) && p.amount_micro > 0 && uint(p.amount_sats) && p.amount_sats > 0 && uint(p.created_at))
   bundleCheck(route(p.endpoint,p.tool_name))
-  if (prices[p.endpoint]) {
-    bundleCheck(p.amount_micro === prices[p.endpoint] && p.tool_name === p.endpoint.slice(4).replaceAll('-','_'))
+  if (Object.hasOwn(prices,p.endpoint)) {
+    bundleCheck(BigInt(p.amount_micro) === BigInt(prices[p.endpoint]) && p.tool_name === p.endpoint.slice(4).replaceAll('-','_'))
   }
 }
 function checkPayload(schema,p) {
@@ -451,8 +505,9 @@ function checkPayload(schema,p) {
   bundleCheck([n,t,cap].every(uint) && n >= 1 && n <= 1000000 && n <= t && t <= cap && digest(p.tab_id_sha256))
   if (schema === SETTLEMENT) {
     bundleCheck(fields(p,[...tab,...fees,'settlement_tickets','net_settlement_micro','batch_compression','calls_sha256','settled_at']))
-    bundleCheck(digest(p.calls_sha256) && uint(p.settled_at) && p.settlement_tickets === 1 &&
-      p.net_settlement_micro === t && p.batch_compression === n+' -> 1')
+    bundleCheck(digest(p.calls_sha256) && uint(p.settled_at) && uint(p.settlement_tickets) &&
+      BigInt(p.settlement_tickets) === 1n && uint(p.net_settlement_micro) &&
+      BigInt(p.net_settlement_micro) === BigInt(t) && p.batch_compression === BigInt(n)+' -> 1')
     return checkFees(p,n,1)
   }
   const callFields = [...tab,...hashes,'seq','seq_max','endpoint','tool_name',
@@ -463,11 +518,11 @@ function checkPayload(schema,p) {
   bundleCheck(p.seq >= 1 && p.seq <= p.seq_max && n <= p.seq_max && p.seq_max <= 1000000)
   bundleCheck(tabRails.includes(p.rail) && protocols.includes(p.protocol) && p.protocol !== 'l402' && route(path,p.tool_name))
   const remainder = BigInt(t)-BigInt(a)
-  bundleCheck(a > 0 && remainder >= BigInt(n-1) && (n > 1 || remainder === 0n))
-  if (prices[path]) {
-    bundleCheck(a === prices[path] && p.tool_name === path.slice(4).replaceAll('-','_'))
-    const excess = Number(remainder)/1000 - 3*(n-1)
-    bundleCheck(Number.isInteger(excess) && excess >= 0 && Math.floor(excess/5)+excess%5 <= n-1)
+  bundleCheck(a > 0 && remainder >= BigInt(n)-1n && (n > 1 || remainder === 0n))
+  if (Object.hasOwn(prices,path)) {
+    bundleCheck(BigInt(a) === BigInt(prices[path]) && p.tool_name === path.slice(4).replaceAll('-','_'))
+    const m = BigInt(n)-1n, excess = remainder/1000n - 3n*m
+    bundleCheck(remainder % 1000n === 0n && excess >= 0n && excess/5n + excess%5n <= m)
   }
 }
 function result(bundle,f) {

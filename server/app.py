@@ -22,6 +22,7 @@ from .ledger import ClearingLedger, verify_tab_settle
 from .lightning_rail import (
     DEFAULT_L402_EXPIRY_SEC, L402MacaroonCodec, LightningBackend,
     lightning_backend_from_env, parse_btc_usd_price, price_micro_to_sats,
+    verify_l402_preimage_hex,
 )
 from .protocol import (
     MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS,
@@ -44,7 +45,7 @@ _SECURITY = {
     "Referrer-Policy": "no-referrer", "X-Valun-Custody-Micro": "0",
     "Cache-Control": "no-store",
 }
-_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
+_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 _ROUTES = {
     spec.path.replace("/v1/", "/v1/" + prefix): (spec, prefix.rstrip("/"))
     for spec in TOOLS_BY_PATH.values() for prefix in ("", "x402/", "mpp/", "l402/")
@@ -411,10 +412,33 @@ class SubcentServerApp:
         if protocol == "l402":
             if self.ln_backend is None:
                 raise SubcentError("E_LN_UNAVAILABLE", "Lightning L402 provider is not configured")
-            mac_payload = self.macaroons.verify(
-                ctx["macaroon"], expected_endpoint=spec.path, expected_tool_name=spec.name,
-                expected_amount_micro=spec.price_micro_usd, expected_schema_sha256=spec.schema_sha256,
-            )
+            try:
+                mac_payload = self.macaroons.verify(
+                    ctx["macaroon"], expected_endpoint=spec.path, expected_tool_name=spec.name,
+                    expected_amount_micro=spec.price_micro_usd, expected_schema_sha256=spec.schema_sha256,
+                )
+            except SubcentError as exc:
+                if exc.code != "E_L402_INVALID" or "expired" not in exc.message.lower():
+                    raise
+                candidate = self.macaroons.verify(
+                    ctx["macaroon"], expected_endpoint=spec.path, expected_tool_name=spec.name,
+                    expected_amount_micro=spec.price_micro_usd, expected_schema_sha256=spec.schema_sha256,
+                    allow_expired=True,
+                )
+                if self.ledger.is_l402_settling(candidate["payment_hash"]):
+                    mac_payload = candidate
+                elif (
+                    not candidate["hold"]
+                    and verify_l402_preimage_hex(ctx["preimage_hex"], candidate["payment_hash"])
+                ):
+                    mac_payload = self.macaroons.verify(
+                        ctx["macaroon"], expected_endpoint=spec.path, expected_tool_name=spec.name,
+                        expected_amount_micro=spec.price_micro_usd,
+                        expected_schema_sha256=spec.schema_sha256,
+                        post_expiry_grace_sec=self.ledger.l402_paid_grace_sec,
+                    )
+                else:
+                    raise
             result = self.ledger.execute_l402_call(
                 macaroon_payload=mac_payload, preimage_hex=ctx["preimage_hex"],
                 backend=self.ln_backend, execute=execute, endpoint=spec.path,
@@ -578,12 +602,14 @@ class _Handler(BaseHTTPRequestHandler):
             if retry_after is not None:
                 err_headers["Retry-After"] = str(retry_after)
             response = error.http_status, data, err_headers
-        except (TimeoutError, ConnectionError):
-            response = 408, _invalid().as_dict(), {}
-        except Exception:
+        except (TimeoutError, ConnectionError) as error:
+            err_headers = {"X-Valun-Hold-Cancelled": "1"} if getattr(error, "hold_cancelled", False) else {}
+            response = 408, _invalid().as_dict(), err_headers
+        except Exception as error:
             # Never surface upstream exceptions, credentials, request data or tracebacks.
+            err_headers = {"X-Valun-Hold-Cancelled": "1"} if getattr(error, "hold_cancelled", False) else {}
             response = 500, {"ok": False, "error_code": "E_INTERNAL",
-                             "custody_held_micro": 0, "leaked_micro": 0}, {}
+                             "custody_held_micro": 0, "leaked_micro": 0}, err_headers
         self._send(*response)
 
     do_GET = do_POST = _dispatch

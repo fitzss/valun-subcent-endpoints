@@ -39,13 +39,19 @@ DEFAULT_L402_EXPIRY_SEC = 600
 DEFAULT_L402_MIN_REMAINING_SEC = 120
 VALID_LN_PROVIDERS = frozenset({"lnd", "phoenixd", "lnbits", "mock"})
 STANDARD_L402_MPP_PROVIDERS = frozenset({"phoenixd", "lnbits", "lnd"})
+HOLD_OPTIONAL_MPP_PROVIDERS = frozenset({"lnd"})
 # BOLT9 feature-bit policy:
 # - AMP (30/31) and keysend (54/55) are ALWAYS forbidden (break invoice preimage binding).
-# - basic_mpp (16/17) is strictly forbidden in hold-invoice mode (single-HTLC accounting),
-#   while allowed for standard non-hold L402 providers (phoenixd, lnbits, non-hold lnd)
+# - Required basic_mpp (bit 16) is strictly forbidden in hold-invoice mode (forces multi-part
+#   splitting, incompatible with single-HTLC hold accounting).
+# - Optional basic_mpp (bit 17) is allowed on LND hold invoices because real LND sets bit 17
+#   on every hold invoice; single-HTLC accounting is enforced at hold lookup time.
+# - Standard non-hold L402 providers (phoenixd, lnbits, non-hold lnd) allow basic_mpp (16/17)
 #   alongside modern Lightning routing bits (e.g., phoenixd's {8, 14, 17, 49, 149}).
+# - Non-MPP / non-hold-capable providers fail closed on basic_mpp (16/17).
 ALWAYS_FORBIDDEN_FEATURE_BITS = frozenset({30, 31, 54, 55})
-HOLD_FORBIDDEN_FEATURE_BITS = frozenset({16, 17})
+HOLD_FORBIDDEN_FEATURE_BITS = frozenset({16})
+BASIC_MPP_FEATURE_BITS = frozenset({16, 17})
 L402_PAYMENT_RAILS = ("l402-mainnet", "l402-testnet", "l402-mock")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -161,8 +167,13 @@ def validate_l402_bolt11(
         raise SubcentError("E_L402_INVALID", "BOLT11 invoice amount mismatch")
     if not isinstance(parsed.payment_hash, bytes) or len(parsed.payment_hash) != 32:
         raise SubcentError("E_L402_INVALID", "Invalid BOLT11 payment_hash")
-    if hold_invoice or provider_name not in STANDARD_L402_MPP_PROVIDERS:
-        forbidden_bits = ALWAYS_FORBIDDEN_FEATURE_BITS | HOLD_FORBIDDEN_FEATURE_BITS
+    if hold_invoice:
+        if provider_name in HOLD_OPTIONAL_MPP_PROVIDERS:
+            forbidden_bits = ALWAYS_FORBIDDEN_FEATURE_BITS | HOLD_FORBIDDEN_FEATURE_BITS
+        else:
+            forbidden_bits = ALWAYS_FORBIDDEN_FEATURE_BITS | BASIC_MPP_FEATURE_BITS
+    elif provider_name not in STANDARD_L402_MPP_PROVIDERS:
+        forbidden_bits = ALWAYS_FORBIDDEN_FEATURE_BITS | BASIC_MPP_FEATURE_BITS
     else:
         forbidden_bits = ALWAYS_FORBIDDEN_FEATURE_BITS
     if parsed.feature_bits & forbidden_bits:
@@ -348,11 +359,25 @@ class LndLightningBackend:
             if self.hold_invoice:
                 snap: HoldInvoiceSnapshot = self.adapter.lookup_hold_invoice(ph, expected_msat=expected_msat)
                 settled = snap.expected_msat // 1000 if snap.state == "SETTLED" else 0
+                acc = snap.accepted_htlcs
+                target_msat = snap.expected_msat if expected_msat is None else expected_msat
+                # Enforce single-HTLC accounting: real LND sets optional basic_mpp (bit 17)
+                # on hold invoices, so multi-HTLC (MPP) splits must yield strictly zero coverage.
+                coverage_msat = (
+                    snap.coverage_msat
+                    if (
+                        snap.state == "ACCEPTED"
+                        and len(acc) == 1
+                        and acc[0].amt_msat == target_msat
+                        and snap.coverage_msat == target_msat
+                    )
+                    else 0
+                )
                 return InvoiceStatus(
                     payment_hash_hex=payment_hash_hex,
                     state=snap.state,
                     settled_sats=settled,
-                    coverage_msat=snap.coverage_msat,
+                    coverage_msat=coverage_msat,
                 )
             resp = self.adapter._request("GET", f"/v1/invoice/{payment_hash_hex}")
         except (LndRpcError, LightningCapabilityError, LightningError, urllib.error.URLError, OSError) as exc:

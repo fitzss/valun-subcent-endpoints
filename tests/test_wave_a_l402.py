@@ -208,7 +208,7 @@ PHOENIXD_FEATURE_PROFILE = (8, 14, 17, 49, 149)
 
 
 def test_phoenixd_feature_bit_profile_and_strict_rejections():
-    """Live phoenixd feature bits pass standard L402; AMP/keysend/hold-MPP/zero-amt/wrong-msat/<120s fail."""
+    """Live phoenixd feature bits pass standard L402; LND hold allows optional bit 17 and rejects bit 16/AMP/keysend."""
     sample_parsed = parse_bolt11(PHOENIXD_SAMPLE_MAINNET_INVOICE, allow_zero_amount=False)
     assert sample_parsed.network == "bc"
     assert sample_parsed.amount_msat == 40_000_000
@@ -231,16 +231,28 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
         assert parsed.feature_bits == frozenset(PHOENIXD_FEATURE_PROFILE)
         assert rail == "l402-mainnet"
 
-    # Hold-invoice mode strictly rejects the phoenixd invoice because of basic_mpp bit 17
-    with pytest.raises(SubcentError, match="forbidden feature bits"):
-        validate_l402_bolt11(
-            PHOENIXD_SAMPLE_MAINNET_INVOICE,
-            expected_amount_sats=40_000,
-            expected_payment_hash_hex=sample_ph_hex,
-            provider_name="lnd",
-            hold_invoice=True,
-            now_sec=sample_now,
-        )
+    # LND hold-invoice mode allows optional basic_mpp bit 17 (real LND sets bit 17 on every hold
+    # invoice, with single-HTLC accounting enforced at lookup), while non-LND hold providers fail closed.
+    hold_parsed, hold_rail = validate_l402_bolt11(
+        PHOENIXD_SAMPLE_MAINNET_INVOICE,
+        expected_amount_sats=40_000,
+        expected_payment_hash_hex=sample_ph_hex,
+        provider_name="lnd",
+        hold_invoice=True,
+        now_sec=sample_now,
+    )
+    assert hold_parsed.feature_bits == frozenset(PHOENIXD_FEATURE_PROFILE)
+    assert hold_rail == "l402-mainnet"
+    for non_lnd_provider in ("phoenixd", "lnbits", "mock"):
+        with pytest.raises(SubcentError, match="forbidden feature bits"):
+            validate_l402_bolt11(
+                PHOENIXD_SAMPLE_MAINNET_INVOICE,
+                expected_amount_sats=40_000,
+                expected_payment_hash_hex=sample_ph_hex,
+                provider_name=non_lnd_provider,
+                hold_invoice=True,
+                now_sec=sample_now,
+            )
 
     # Corrupted Bech32 checksum strictly rejected
     bad_checksum = PHOENIXD_SAMPLE_MAINNET_INVOICE[:-1] + ("q" if PHOENIXD_SAMPLE_MAINNET_INVOICE[-1] != "q" else "p")
@@ -296,14 +308,21 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
                 provider_name=provider, hold_invoice=False, expected_network="bc", now_sec=now,
             )
             assert parsed.amount_msat == 3000 and rail == "l402-mainnet"
-        # Hold-invoice mode strictly rejects both basic_mpp bits 16 and 17
-        with pytest.raises(SubcentError, match="forbidden feature bits"):
-            validate_l402_bolt11(
+        # LND hold-invoice mode strictly rejects required basic_mpp (bit 16) while allowing optional bit 17
+        if mpp_bit == 16:
+            with pytest.raises(SubcentError, match="forbidden feature bits"):
+                validate_l402_bolt11(
+                    inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
+                    provider_name="lnd", hold_invoice=True, now_sec=now,
+                )
+        else:
+            hold_parsed, hold_rail = validate_l402_bolt11(
                 inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
-                provider_name="lnd", hold_invoice=True, now_sec=now,
+                provider_name="lnd", hold_invoice=True, expected_network="bc", now_sec=now,
             )
+            assert hold_parsed.amount_msat == 3000 and hold_rail == "l402-mainnet"
 
-    # AMP (30/31) and keysend (54/55) are ALWAYS rejected even on standard phoenixd/lnbits/lnd
+    # AMP (30/31) and keysend (54/55) are ALWAYS rejected on standard L402 and LND hold invoices
     for bad_bit in (30, 31, 54, 55):
         bad_inv = encode_test_bolt11(
             payment_hash=ph, timestamp=now, network="bc", amount_sats=3, expiry=600,
@@ -315,6 +334,11 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
                     bad_inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
                     provider_name=provider, hold_invoice=False, now_sec=now,
                 )
+        with pytest.raises(SubcentError, match="forbidden feature bits"):
+            validate_l402_bolt11(
+                bad_inv, expected_amount_sats=3, expected_payment_hash_hex=ph.hex(),
+                provider_name="lnd", hold_invoice=True, now_sec=now,
+            )
 
     # Zero-amount invoice with phoenixd bits strictly rejected
     zero_amt = encode_test_bolt11(

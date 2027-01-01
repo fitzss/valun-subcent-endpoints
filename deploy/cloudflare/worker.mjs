@@ -18,6 +18,8 @@ const forwarded = ['accept','content-type','mcp-protocol-version','idempotency-k
   'x-payment-protocol','x-valun-rail','x-valun-idempotency-key',
   'authorization','x-mpp-session-id','x-valun-tab-id','x-valun-seq','x-valun-voucher','x-valun-schema-sha256']
 
+const upstreamResponses = new WeakMap()
+
 function secure(response) {
   const headers = new Headers(response.headers)
   if (response.status === 402 && headers.has('payment-required') &&
@@ -33,7 +35,9 @@ function secure(response) {
   headers.set('X-Valun-Custody-Micro','0')
   headers.set('Cache-Control','no-store')
   headers.set('Content-Security-Policy',csp)
-  return new Response(response.body,{status:response.status,headers})
+  const out = new Response(response.body,{status:response.status,headers})
+  upstreamResponses.set(out,response)
+  return out
 }
 
 // The challenge fields are ASCII. Sort keys to match the origin's canonical envelopes.

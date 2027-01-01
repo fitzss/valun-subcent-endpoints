@@ -7,10 +7,10 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { deflateRawSync } from 'node:zlib'
 import {
-  advanceSeenMask, blake2b256, decodeProofFragment, encodeProofFragment, jcsBytes,
-  strictJsonParse, verifyReceiptOffline, generateKeyPair, schnorrVerify, schnorrSign,
-  encodePoint, decodePoint, G, pointAdd, pointMul, N, P, domainHashJcsSha256,
-  computeSchemaSha256, computeActionRef, sha256
+  advanceSeenMask, blake2b256, buildReceipt, decodeProofFragment, encodeProofFragment,
+  feeMetrics, jcsBytes, L402, strictJsonParse, TELEMETRY, verifyReceiptOffline,
+  generateKeyPair, schnorrVerify, schnorrSign, encodePoint, decodePoint, G,
+  pointAdd, pointMul, N, P, domainHashJcsSha256, computeSchemaSha256, computeActionRef, sha256
 } from '../starter/node/crypto_core.mjs'
 import { withValunTab, createTabClient, verifyProofOffline } from '../starter/node/valun_tab.mjs'
 import { createWorkerHandler } from '../deploy/cloudflare/worker.mjs'
@@ -113,6 +113,102 @@ test('offline verifier checks issuer, signature and signed arithmetic',async()=>
     b.signature_hex = schnorrSign(digest,kp.secretBytes,kp.pubkeyBytes).toString('hex')
     assert.throws(()=>verifyReceiptOffline(encodeProofFragment(b)),failure('E_BUNDLE_FORMAT'))
   }
+})
+
+function telemetryFixture({callsByEndpoint,callsByProtocol,tabsOpen=0,tabsSettled=0,callsBatchedTotal=0}) {
+  const epPrices = {'/v1/extract':3000n,'/v1/verify-domain':4000n,'/v1/audit-diff':8000n}
+  let n = 0n, vol = 0n
+  for (const [k,v] of Object.entries(callsByEndpoint)) { n += BigInt(v); vol += epPrices[k]*BigInt(v) }
+  const o = BigInt(tabsOpen), s = BigInt(tabsSettled), b = BigInt(callsBatchedTotal)
+  const l402 = Object.hasOwn(callsByProtocol,'l402') ? BigInt(callsByProtocol.l402) : 0n
+  const tickets = o + s + l402
+  const fees = feeMetrics(n,tickets)
+  const toVal = x => x <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(x) : x
+  return {
+    unit:'USD_MICRO',custody_held_micro:0,leaked_micro:0,
+    gross_micro_calls:toVal(n),gross_volume_micro:toVal(vol),
+    tabs_open:toVal(o),tabs_settled:toVal(s),calls_batched_total:toVal(b),
+    retry_loops_killed:0,replays_blocked:0,ssrf_blocked:0,
+    card_30c_floor_micro:fees.gross_card_30c_floor_avoided_micro,
+    mpp_50c_floor_micro:fees.gross_mpp_50c_floor_avoided_micro,
+    valun_per_call_fee_micro:0,effective_settlement_tickets:toVal(tickets),
+    ...fees,calls_by_endpoint:callsByEndpoint,calls_by_protocol:callsByProtocol,
+    batch_compression:b+' -> '+s
+  }
+}
+
+test('F-MED-04: BigInt arithmetic in feeMetrics and checkTelemetry beyond Number.MAX_SAFE_INTEGER',()=>{
+  const kp = generateKeyPair(Buffer.from('f-med-04-node-unit'))
+  const MAX_INT = (1n << 63n) - 1n
+  const MAX_CALLS = 18446744073709
+
+  // Safe vs BigInt threshold in feeMetrics: 18_014_398_509 * 500_000 <= MAX_SAFE_INTEGER < 18_014_398_510 * 500_000.
+  const below = feeMetrics(18014398509,0)
+  assert.equal(below.gross_mpp_50c_floor_avoided_micro,9007199254500000)
+  const atThreshold = feeMetrics(18014398510,0)
+  assert.equal(atThreshold.gross_mpp_50c_floor_avoided_micro,9007199255000000n)
+  assert.equal(atThreshold.gross_card_30c_floor_avoided_micro,5404319553000000)
+  assert.deepEqual(feeMetrics(20000000000,20000),{
+    fees_saved_vs_card_30c_micro:5999994000000000,
+    fees_saved_vs_mpp_50c_micro:9999990000000000n,
+    gross_card_30c_floor_avoided_micro:6000000000000000,
+    gross_mpp_50c_floor_avoided_micro:10000000000000000n
+  })
+  assert.deepEqual(feeMetrics(20000000000n,20000n),feeMetrics(20000000000,20000))
+  assert.equal(feeMetrics(5,10).fees_saved_vs_mpp_50c_micro,0)
+  for (const [c,t] of [[-1,0],[0,-1],[1.5,0],[NaN,0],[9007199254740992,0],[1n<<63n,0],['10',0],[true,0]])
+    assert.throws(()=>feeMetrics(c,t),failure('E_INVALID_INPUT'))
+
+  // Valid 20B-call, 10B-settled/10B-open-tabs, and MAX_INT-ceiling telemetry receipts verify cleanly.
+  const payload20b = telemetryFixture({
+    callsByEndpoint:{'/v1/extract':20000000000},
+    callsByProtocol:{x402:20000000000},
+    tabsSettled:20000,callsBatchedTotal:20000000000
+  })
+  const payload10bTabs = telemetryFixture({
+    callsByEndpoint:{'/v1/verify-domain':20000000000},
+    callsByProtocol:{valun_tab:20000000000},
+    tabsOpen:10000000000,tabsSettled:10000000000,callsBatchedTotal:10000000000
+  })
+  const payloadMax = telemetryFixture({
+    callsByEndpoint:{'/v1/audit-diff':MAX_CALLS},
+    callsByProtocol:{x402:MAX_CALLS},
+    tabsSettled:18446745,callsBatchedTotal:MAX_CALLS
+  })
+  for (const payload of [payload20b,payload10bTabs,payloadMax]) {
+    const receipt = buildReceipt(TELEMETRY,payload,kp)
+    const verified = verifyReceiptOffline(receipt.verify_url,{expectedServerPubkeyHex:kp.pubkeyHex})
+    assert.deepEqual(verified.bundle,receipt.bundle)
+    assert.equal(verified.payload.custody_held_micro,0)
+    assert.equal(verified.payload.leaked_micro,0)
+  }
+
+  // +1 tamper above 2^53 (collides under IEEE-754 float) is rejected with E_BUNDLE_FORMAT.
+  const tampered = {...payload20b,
+    gross_mpp_50c_floor_avoided_micro:10000000000000001n,
+    mpp_50c_floor_micro:10000000000000001n}
+  const tamperDigest = domainHashJcsSha256(TELEMETRY,tampered)
+  const tamperBundle = {schema:TELEMETRY,payload:tampered,evidence_hash:tamperDigest.toString('hex'),
+    server_pubkey_hex:kp.pubkeyHex,signature_hex:schnorrSign(tamperDigest,kp.secretBytes,kp.pubkeyBytes).toString('hex')}
+  assert.throws(()=>verifyReceiptOffline(encodeProofFragment(tamperBundle)),failure('E_BUNDLE_FORMAT'))
+
+  // Overflow past MAX_INT (2^63 - 1) is rejected with E_BUNDLE_FORMAT.
+  const overflow = telemetryFixture({
+    callsByEndpoint:{'/v1/extract':MAX_CALLS+1},
+    callsByProtocol:{x402:MAX_CALLS+1},
+    tabsSettled:18446745,callsBatchedTotal:MAX_CALLS+1
+  })
+  assert(overflow.gross_mpp_50c_floor_avoided_micro > MAX_INT)
+  assert.throws(()=>buildReceipt(TELEMETRY,overflow,kp),failure('E_BUNDLE_FORMAT'))
+
+  // L402 amount_sats boundary: MAX_INT accepted, MAX_INT + 1 rejected.
+  const h = sha256(Buffer.from('l402-max-int')).toString('hex')
+  const l402Max = {unit:'USD_MICRO',custody_held_micro:0,leaked_micro:0,payment_hash:h,input_sha256:h,
+    output_sha256:h,schema_sha256:h,endpoint:'/v1/mega-tool',tool_name:'mega_tool',rail:'l402',protocol:'l402',
+    transport:'http',payment_rail:'l402-mock',amount_micro:MAX_INT,amount_sats:MAX_INT,hold_invoice:false,created_at:1750000000}
+  const l402Receipt = buildReceipt(L402,l402Max,kp)
+  assert.equal(verifyReceiptOffline(l402Receipt.verify_url,{expectedServerPubkeyHex:kp.pubkeyHex}).payload.amount_sats,MAX_INT)
+  assert.throws(()=>buildReceipt(L402,{...l402Max,amount_sats:MAX_INT+1n},kp),failure('E_BUNDLE_FORMAT'))
 })
 
 test('live Node HTTP, x402, MPP, L1 tab, MCP, settlement and public counters',async t=>{
@@ -252,7 +348,7 @@ async function pythonOrigin(t) {
   async function read() {
     const {done,value} = await lines.next()
     assert(!done,'Python closed the control channel')
-    return JSON.parse(value)
+    return strictJsonParse(value)
   }
   const {port,pub,vector} = await Promise.race([read(),stopped])
   return {base:'http://127.0.0.1:'+port,pub,vector,async checkProof(result,key) {
@@ -539,6 +635,26 @@ test('Node 24 and Python live interoperability', {timeout:60000}, async t=>{
         assert.equal(result.status,402)
         challengeId(result.h,'mpp',3000,extract.schemaSha256)
       }
+    }
+  })
+
+  await t.test('Python and Node agree on 20B-call and MAX_INT-ceiling telemetry receipts',async()=>{
+    const kp = generateKeyPair(Buffer.from('f-med-04-interop'))
+    for (const payload of [
+      telemetryFixture({
+        callsByEndpoint:{'/v1/extract':20000000000},
+        callsByProtocol:{x402:20000000000},
+        tabsSettled:20000,callsBatchedTotal:20000000000
+      }),
+      telemetryFixture({
+        callsByEndpoint:{'/v1/audit-diff':18446744073709},
+        callsByProtocol:{x402:18446744073709},
+        tabsSettled:18446745,callsBatchedTotal:18446744073709
+      })
+    ]) {
+      const receipt = buildReceipt(TELEMETRY,payload,kp)
+      const local = verifyReceiptOffline(receipt.verify_url,{expectedServerPubkeyHex:kp.pubkeyHex})
+      await origin.checkProof(local,kp.pubkeyHex)
     }
   })
 })

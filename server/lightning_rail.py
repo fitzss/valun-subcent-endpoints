@@ -141,7 +141,8 @@ def price_micro_to_sats(price_micro_usd: int, btc_usd_price: int = DEFAULT_BTC_U
     """Exact integer ceiling conversion from micro-USD to satoshis (zero floats)."""
     require_int(price_micro_usd, name="price_micro_usd")
     require_int(btc_usd_price, name="btc_usd_price")
-    return max(1, (price_micro_usd * 100 + btc_usd_price - 1) // btc_usd_price)
+    amount_sats = max(1, (price_micro_usd * 100 + btc_usd_price - 1) // btc_usd_price)
+    return require_int(amount_sats, name="amount_sats")
 
 
 def derive_payment_rail(provider_name: str, bolt11_network: str) -> str:

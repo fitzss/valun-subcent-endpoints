@@ -43,6 +43,7 @@ DEFAULT_MAX_L402_LOCKS = 4096
 DEFAULT_MAX_TAB_LOCKS = 4096
 DEFAULT_L402_PRUNE_INTERVAL_SEC = 60
 DEFAULT_L402_PENDING_TTL_SEC = 600
+DEFAULT_RETRY_WINDOW_SEC = 60
 DEFAULT_HOLD_DELTA_NODE = DEFAULT_DELTA_NODE
 DEFAULT_HOLD_DELTA_SAFETY = DEFAULT_DELTA_SAFETY
 DEFAULT_TOOL_TIMEOUT_SEC = 10
@@ -228,6 +229,8 @@ _TABLES = (
         receipt_fragment TEXT NOT NULL, response_json TEXT NOT NULL, created_at INTEGER NOT NULL,
         PRIMARY KEY(tab_id, seq)
     )""",
+    """CREATE INDEX IF NOT EXISTS idx_calls_retry_window
+       ON calls(tab_id, endpoint, input_sha256, created_at DESC, seq DESC)""",
     """CREATE TABLE IF NOT EXISTS idempotency(
         tab_id TEXT NOT NULL, action_ref TEXT NOT NULL, prior_seq INTEGER NOT NULL,
         endpoint TEXT NOT NULL, amount_micro INTEGER NOT NULL, receipt_fragment TEXT NOT NULL,
@@ -325,6 +328,7 @@ class _Call:
     now_sec: int
     expected_cumulative_micro: int | None = None
     is_benchmark: bool = False
+    has_idempotency_key: bool = False
 
 
 class ClearingLedger:
@@ -497,10 +501,30 @@ class ClearingLedger:
         ).fetchone()
         if prior:
             raise SubcentError("E_RETRY_LOOP_DETECTED", "Action already delivered", details={
-                "action_ref": call.action_ref, "prior_seq": prior["prior_seq"],
+                "action_ref": prior["action_ref"], "prior_seq": prior["prior_seq"],
                 "prior_receipt_fragment": prior["receipt_fragment"],
                 "prior_response": _load_stored(prior["response_json"]), "incremental_spend_micro": 0,
             })
+        if not call.has_idempotency_key:
+            # F-MED-06: Enforce a sliding 60-second window on (tab_id, endpoint, input_sha256)
+            # for implicit (no Idempotency-Key) retry-loop protection across minute boundaries.
+            window_start = call.now_sec - DEFAULT_RETRY_WINDOW_SEC
+            window_end = min(MAX_INT, call.now_sec + DEFAULT_RETRY_WINDOW_SEC - 1)
+            recent = db.execute(
+                """SELECT seq, action_ref, receipt_fragment, response_json
+                   FROM calls
+                   WHERE tab_id=? AND endpoint=? AND input_sha256=?
+                     AND created_at > ? AND created_at <= ?
+                   ORDER BY created_at DESC, seq DESC
+                   LIMIT 1""",
+                (tab_id, v["endpoint"], _sha(call.args_json), window_start, window_end),
+            ).fetchone()
+            if recent:
+                raise SubcentError("E_RETRY_LOOP_DETECTED", "Action already delivered", details={
+                    "action_ref": recent["action_ref"], "prior_seq": recent["seq"],
+                    "prior_receipt_fragment": recent["receipt_fragment"],
+                    "prior_response": _load_stored(recent["response_json"]), "incremental_spend_micro": 0,
+                })
         total += v["amount_micro"]
         if total > cap:
             raise SubcentError("E_TAB_CAP_EXCEEDED", "Tab limit exceeded")
@@ -564,7 +588,7 @@ class ClearingLedger:
         )
         _voucher_check(v.get("action_ref", action) == action, "Action commitment mismatch")
         call = _Call(MappingProxyType(v), protocol, args_json, schema_json, action, now,
-                     expected_cumulative_micro, bool(is_benchmark))
+                     expected_cumulative_micro, bool(is_benchmark), idempotency_key is not None)
         with self._checked_tab(call):
             return call
 

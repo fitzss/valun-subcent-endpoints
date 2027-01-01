@@ -6,7 +6,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-_REQUIRES = "valun-subcent-endpoints requires valun-core==1.2.1"
+_REQUIRES = "valun-subcent-endpoints requires valun-core==1.2.2"
 if find_spec("valun_core") is None:
     _venv = Path(__file__).resolve().parents[1] / ".venv"
     for _site in (_venv / "Lib/site-packages", *_venv.glob("lib/python*/site-packages")):
@@ -19,7 +19,7 @@ try:
 except ImportError as exc:
     raise ImportError(_REQUIRES) from exc
 
-if getattr(valun_core, "__version__", None) != "1.2.1":
+if getattr(valun_core, "__version__", None) != "1.2.2":
     raise ImportError(_REQUIRES)
 
 from valun_core import schnorr

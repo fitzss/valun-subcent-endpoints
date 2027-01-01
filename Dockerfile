@@ -3,9 +3,9 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 RUN --mount=type=bind,target=/build \
-    if ls /build/wheels/valun_core-1.2.1-*.whl >/dev/null 2>&1; then \
-        python -B -m pip install --no-cache-dir --no-index --find-links=/build/wheels valun-core==1.2.1; \
-    else python -B -m pip install --no-cache-dir valun-core==1.2.1; fi
+    if ls /build/wheels/valun_core-1.2.2-*.whl >/dev/null 2>&1; then \
+        python -B -m pip install --no-cache-dir --no-index --find-links=/build/wheels valun-core==1.2.2; \
+    else python -B -m pip install --no-cache-dir valun-core==1.2.2; fi
 RUN useradd --system --user-group --create-home valun && install -d -m 0700 -o valun -g valun /data
 COPY server/ server/
 COPY starter/ starter/

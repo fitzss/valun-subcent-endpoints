@@ -112,8 +112,8 @@ def verify_in_node(verify_url: str, expected_pub: str) -> dict:
 def test_valun_core_version_pinned():
     import valun_core
 
-    assert importlib.metadata.version("valun-core") == "1.2.1"
-    assert valun_core.__version__ == "1.2.1"
+    assert importlib.metadata.version("valun-core") == "1.2.2"
+    assert valun_core.__version__ == "1.2.2"
 
 
 def test_ln_provider_config_fail_closed_and_safe_default():

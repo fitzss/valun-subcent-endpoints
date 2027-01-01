@@ -12,10 +12,10 @@ The origin checks the signature, terms, price, sequence and output schema. It ru
 
 ## Run locally
 
-Use Python 3.12+ in `.venv` and Node 24. The sole Python runtime dependency is `valun-core==1.2.1`. Pytest is for development. Node uses built-ins only.
+Use Python 3.12+ in `.venv` and Node 24. The sole Python runtime dependency is `valun-core==1.2.2`. Pytest is for development. Node uses built-ins only.
 
 ```powershell
-.\.venv\Scripts\python.exe -B -m pip install "valun-core==1.2.1" "pytest>=8"
+.\.venv\Scripts\python.exe -B -m pip install "valun-core==1.2.2" "pytest>=8"
 .\.venv\Scripts\python.exe -B -m server.app --db :memory:
 ```
 

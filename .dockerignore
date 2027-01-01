@@ -4,7 +4,7 @@
 !starter/
 !starter/**
 !wheels/
-!wheels/valun_core-1.2.1-*.whl
+!wheels/valun_core-1.2.2-*.whl
 **/__pycache__/
 **/*.pyc
 **/*.db*

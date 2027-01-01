@@ -22,6 +22,7 @@ from .ledger import ClearingLedger, verify_tab_settle
 from .lightning_rail import (
     DEFAULT_L402_EXPIRY_SEC, L402MacaroonCodec, LightningBackend,
     lightning_backend_from_env, parse_btc_usd_price, price_micro_to_sats,
+    verify_l402_preimage_hex,
 )
 from .protocol import (
     MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS,
@@ -424,9 +425,20 @@ class SubcentServerApp:
                     expected_amount_micro=spec.price_micro_usd, expected_schema_sha256=spec.schema_sha256,
                     allow_expired=True,
                 )
-                if not self.ledger.is_l402_settling(candidate["payment_hash"]):
+                if self.ledger.is_l402_settling(candidate["payment_hash"]):
+                    mac_payload = candidate
+                elif (
+                    not candidate["hold"]
+                    and verify_l402_preimage_hex(ctx["preimage_hex"], candidate["payment_hash"])
+                ):
+                    mac_payload = self.macaroons.verify(
+                        ctx["macaroon"], expected_endpoint=spec.path, expected_tool_name=spec.name,
+                        expected_amount_micro=spec.price_micro_usd,
+                        expected_schema_sha256=spec.schema_sha256,
+                        post_expiry_grace_sec=self.ledger.l402_paid_grace_sec,
+                    )
+                else:
                     raise
-                mac_payload = candidate
             result = self.ledger.execute_l402_call(
                 macaroon_payload=mac_payload, preimage_hex=ctx["preimage_hex"],
                 backend=self.ln_backend, execute=execute, endpoint=spec.path,

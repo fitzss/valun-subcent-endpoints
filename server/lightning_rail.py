@@ -40,6 +40,9 @@ from .jcs_strict import MAX_INT, is_digest, require_int, strict_jcs_bytes, stric
 DEFAULT_BTC_USD_PRICE = 100_000
 DEFAULT_L402_EXPIRY_SEC = 600
 DEFAULT_L402_MIN_REMAINING_SEC = 120
+DEFAULT_L402_PAID_GRACE_SEC = 3600
+DEFAULT_L402_MAX_ISSUED_SKEW_SEC = 30
+DEFAULT_L402_MAX_EXPIRY_SKEW_SEC = 60
 VALID_LN_PROVIDERS = frozenset({"lnd", "phoenixd", "lnbits", "mock"})
 STANDARD_L402_MPP_PROVIDERS = frozenset({"phoenixd", "lnbits", "lnd"})
 HOLD_OPTIONAL_MPP_PROVIDERS = frozenset({"lnd"})
@@ -161,12 +164,20 @@ def validate_l402_bolt11(
     hold_invoice: bool = False,
     now_sec: int | None = None,
     min_remaining_sec: int = DEFAULT_L402_MIN_REMAINING_SEC,
+    max_expiry_sec: int = DEFAULT_L402_EXPIRY_SEC,
+    max_issued_skew_sec: int = DEFAULT_L402_MAX_ISSUED_SKEW_SEC,
+    max_expiry_skew_sec: int = DEFAULT_L402_MAX_EXPIRY_SKEW_SEC,
+    post_expiry_grace_sec: int = 0,
     expected_network: str | None = None,
     expected_payment_rail: str | None = None,
 ) -> tuple[Bolt11Invoice, str]:
     """Strictly validate a BOLT11 invoice using valun_core.lightning.parse_bolt11."""
     require_int(expected_amount_sats, name="expected_amount_sats")
     require_int(min_remaining_sec, name="min_remaining_sec", allow_zero=True)
+    require_int(max_expiry_sec, name="max_expiry_sec")
+    require_int(max_issued_skew_sec, name="max_issued_skew_sec", allow_zero=True)
+    require_int(max_expiry_skew_sec, name="max_expiry_skew_sec", allow_zero=True)
+    require_int(post_expiry_grace_sec, name="post_expiry_grace_sec", allow_zero=True)
     if type(hold_invoice) is not bool:
         raise SubcentError("E_L402_INVALID", "Invalid hold_invoice flag")
     now = _now_ts(now_sec)
@@ -189,14 +200,39 @@ def validate_l402_bolt11(
         forbidden_bits = ALWAYS_FORBIDDEN_FEATURE_BITS
     if parsed.feature_bits & forbidden_bits:
         raise SubcentError("E_L402_INVALID", "BOLT11 invoice contains forbidden feature bits")
-    remaining_sec = parsed.expires_at - now
-    if remaining_sec <= 0:
-        raise SubcentError("E_L402_INVALID", "BOLT11 invoice expired")
-    if remaining_sec < min_remaining_sec:
+    issued_at = parsed.timestamp
+    expires_at = parsed.expires_at
+    if issued_at < 0 or issued_at > MAX_INT or expires_at <= 0 or expires_at > MAX_INT:
+        raise SubcentError("E_L402_INVALID", "Invalid BOLT11 invoice timestamps")
+    if issued_at >= expires_at:
+        raise SubcentError("E_L402_INVALID", "BOLT11 invoice timestamp must precede expires_at")
+    if issued_at > now + max_issued_skew_sec:
         raise SubcentError(
             "E_L402_INVALID",
-            f"BOLT11 invoice remaining expiry below {min_remaining_sec}s minimum",
+            f"BOLT11 invoice timestamp exceeds {max_issued_skew_sec}s clock skew limit",
         )
+    remaining_sec = expires_at - now
+    max_allowed_remaining = max_expiry_sec + max_expiry_skew_sec
+    if remaining_sec > max_allowed_remaining or (expires_at - issued_at) > max_allowed_remaining:
+        raise SubcentError(
+            "E_L402_INVALID",
+            f"BOLT11 invoice expiry exceeds {max_allowed_remaining}s upper bound",
+        )
+    effective_grace_sec = 0 if hold_invoice else post_expiry_grace_sec
+    if effective_grace_sec > 0:
+        if remaining_sec < -effective_grace_sec:
+            raise SubcentError(
+                "E_L402_INVALID",
+                "BOLT11 invoice expired beyond post-expiry grace window",
+            )
+    else:
+        if remaining_sec <= 0:
+            raise SubcentError("E_L402_INVALID", "BOLT11 invoice expired")
+        if remaining_sec < min_remaining_sec:
+            raise SubcentError(
+                "E_L402_INVALID",
+                f"BOLT11 invoice remaining expiry below {min_remaining_sec}s minimum",
+            )
     if expected_payment_hash_hex is not None:
         if not is_digest(expected_payment_hash_hex):
             raise SubcentError("E_L402_INVALID", "Invalid payment hash")
@@ -751,6 +787,7 @@ class LndLightningBackend:
             provider_name=self.provider_name,
             hold_invoice=self.hold_invoice,
             now_sec=now,
+            max_expiry_sec=min(expiry_sec, DEFAULT_L402_EXPIRY_SEC),
         )
         return CreatedInvoice(
             payment_hash_hex=parsed.payment_hash.hex(),
@@ -893,6 +930,7 @@ class PhoenixdLightningBackend:
             provider_name=self.provider_name,
             hold_invoice=self.hold_invoice,
             now_sec=now,
+            max_expiry_sec=min(expiry_sec, DEFAULT_L402_EXPIRY_SEC),
         )
         return CreatedInvoice(
             payment_hash_hex=parsed.payment_hash.hex(),
@@ -977,6 +1015,7 @@ class LnbitsLightningBackend:
             provider_name=self.provider_name,
             hold_invoice=self.hold_invoice,
             now_sec=now,
+            max_expiry_sec=min(expiry_sec, DEFAULT_L402_EXPIRY_SEC),
         )
         return CreatedInvoice(
             payment_hash_hex=parsed.payment_hash.hex(),
@@ -1076,6 +1115,7 @@ class MockLightningBackend:
                 provider_name=self.provider_name,
                 hold_invoice=self.hold_invoice,
                 now_sec=now,
+                max_expiry_sec=min(expiry_sec, DEFAULT_L402_EXPIRY_SEC),
             )
             ph_hex = payment_hash.hex()
             self._invoices[ph_hex] = {
@@ -1323,7 +1363,17 @@ class L402MacaroonCodec:
         expected_schema_sha256: str,
         now_sec: int | None = None,
         allow_expired: bool = False,
+        max_expiry_sec: int = DEFAULT_L402_EXPIRY_SEC,
+        max_issued_skew_sec: int = DEFAULT_L402_MAX_ISSUED_SKEW_SEC,
+        max_expiry_skew_sec: int = DEFAULT_L402_MAX_EXPIRY_SKEW_SEC,
+        post_expiry_grace_sec: int = 0,
     ) -> dict[str, Any]:
+        if type(allow_expired) is not bool:
+            raise SubcentError("E_L402_INVALID", "Invalid allow_expired flag")
+        require_int(max_expiry_sec, name="max_expiry_sec")
+        require_int(max_issued_skew_sec, name="max_issued_skew_sec", allow_zero=True)
+        require_int(max_expiry_skew_sec, name="max_expiry_skew_sec", allow_zero=True)
+        require_int(post_expiry_grace_sec, name="post_expiry_grace_sec", allow_zero=True)
         if type(macaroon) is not str or macaroon.count(".") != 1:
             raise SubcentError("E_L402_INVALID", "Malformed L402 macaroon")
         payload_b64, tag_b64 = macaroon.split(".", 1)
@@ -1359,9 +1409,34 @@ class L402MacaroonCodec:
             raise SubcentError("E_L402_INVALID", "L402 macaroon does not match endpoint or price")
         if payload["schema_sha256"] != expected_schema_sha256:
             raise SubcentError("E_SCHEMA_DRIFT", "L402 macaroon schema commitment mismatch")
+        now = _now_ts(now_sec)
+        issued_at = payload["issued_at"]
+        expires_at = payload["expires_at"]
+        if issued_at < 0 or issued_at > MAX_INT or expires_at <= 0 or expires_at > MAX_INT:
+            raise SubcentError("E_L402_INVALID", "Invalid L402 macaroon timestamps")
+        if issued_at >= expires_at:
+            raise SubcentError("E_L402_INVALID", "L402 macaroon issued_at must precede expires_at")
+        if issued_at > now + max_issued_skew_sec:
+            raise SubcentError(
+                "E_L402_INVALID",
+                f"L402 macaroon issued_at exceeds {max_issued_skew_sec}s clock skew limit",
+            )
+        remaining_sec = expires_at - now
+        max_allowed_remaining = max_expiry_sec + max_expiry_skew_sec
+        if remaining_sec > max_allowed_remaining or (expires_at - issued_at) > max_allowed_remaining:
+            raise SubcentError(
+                "E_L402_INVALID",
+                f"L402 macaroon expiry exceeds {max_allowed_remaining}s upper bound",
+            )
         if not allow_expired:
-            now = _now_ts(now_sec)
-            if payload["expires_at"] <= now:
+            effective_grace_sec = 0 if payload["hold"] else post_expiry_grace_sec
+            if effective_grace_sec > 0:
+                if remaining_sec < -effective_grace_sec:
+                    raise SubcentError(
+                        "E_L402_INVALID",
+                        "L402 macaroon expired beyond post-expiry grace window",
+                    )
+            elif remaining_sec <= 0:
                 raise SubcentError("E_L402_INVALID", "L402 macaroon expired")
         return payload
 

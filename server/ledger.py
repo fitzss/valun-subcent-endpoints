@@ -26,8 +26,9 @@ from .jcs_strict import (
     is_digest, require_int, strict_jcs_bytes, strict_json_loads,
 )
 from .lightning_rail import (
-    CreatedInvoice, L402_PAYMENT_RAILS, LightningBackend, validate_l402_bolt11,
-    verify_l402_preimage_hex,
+    CreatedInvoice, DEFAULT_L402_EXPIRY_SEC, DEFAULT_L402_MAX_EXPIRY_SKEW_SEC,
+    DEFAULT_L402_MAX_ISSUED_SKEW_SEC, DEFAULT_L402_PAID_GRACE_SEC, L402_PAYMENT_RAILS,
+    LightningBackend, validate_l402_bolt11, verify_l402_preimage_hex,
 )
 from .receipts import (
     CALL_RECEIPT_SCHEMA, L402_RECEIPT_SCHEMA, PROTOCOLS, TAB_RAILS, TAB_SETTLEMENT_SCHEMA,
@@ -336,7 +337,8 @@ class ClearingLedger:
                  max_l402_locks: int = DEFAULT_MAX_L402_LOCKS,
                  max_tab_locks: int = DEFAULT_MAX_TAB_LOCKS,
                  l402_prune_interval_sec: int = DEFAULT_L402_PRUNE_INTERVAL_SEC,
-                 l402_pending_ttl_sec: int = DEFAULT_L402_PENDING_TTL_SEC):
+                 l402_pending_ttl_sec: int = DEFAULT_L402_PENDING_TTL_SEC,
+                 l402_paid_grace_sec: int = DEFAULT_L402_PAID_GRACE_SEC):
         prices = ENDPOINT_PRICES if endpoint_prices is None else endpoint_prices
         if not isinstance(prices, Mapping) or not prices:
             raise SubcentError("E_INVALID_INPUT", "Expected a price table")
@@ -349,6 +351,9 @@ class ClearingLedger:
             l402_prune_interval_sec, name="l402_prune_interval_sec", allow_zero=True
         )
         self._l402_pending_ttl_sec = require_int(l402_pending_ttl_sec, name="l402_pending_ttl_sec")
+        self._l402_paid_grace_sec = require_int(
+            l402_paid_grace_sec, name="l402_paid_grace_sec", allow_zero=True
+        )
         self._l402_locks_guard = threading.Lock()
         self._l402_locks: dict[str, threading.Lock] = {}
         self._l402_lock_refs: dict[str, int] = {}
@@ -433,6 +438,10 @@ class ClearingLedger:
     @property
     def server_pubkey_hex(self):
         return self.server_kp.pubkey.hex()
+
+    @property
+    def l402_paid_grace_sec(self) -> int:
+        return self._l402_paid_grace_sec
 
     def close(self):
         with self._lock:
@@ -761,11 +770,28 @@ class ClearingLedger:
                     self._l402_lock_refs[payment_hash_hex] = remaining
 
     def _prune_expired_l402_pending_in_tx(self, db, now: int) -> int:
-        cur = db.execute(
-            """DELETE FROM l402_payments
-               WHERE status='PENDING' AND COALESCE(expires_at, created_at + ?) <= ?""",
-            (self._l402_pending_ttl_sec, now),
-        )
+        if self._l402_paid_grace_sec > 0:
+            cur = db.execute(
+                """DELETE FROM l402_payments
+                   WHERE status='PENDING'
+                     AND (
+                       (hold_invoice=1 AND COALESCE(expires_at, created_at + ?) <= ?)
+                       OR (hold_invoice=0 AND COALESCE(expires_at, created_at + ?) + ? < ?)
+                     )""",
+                (
+                    self._l402_pending_ttl_sec,
+                    now,
+                    self._l402_pending_ttl_sec,
+                    self._l402_paid_grace_sec,
+                    now,
+                ),
+            )
+        else:
+            cur = db.execute(
+                """DELETE FROM l402_payments
+                   WHERE status='PENDING' AND COALESCE(expires_at, created_at + ?) <= ?""",
+                (self._l402_pending_ttl_sec, now),
+            )
         self._last_l402_prune = now
         self._l402_since_prune = 0
         return cur.rowcount
@@ -1090,6 +1116,33 @@ class ClearingLedger:
             raise SubcentError("E_L402_INVALID", "L402 macaroon endpoint or price mismatch")
 
         now = _now(now_sec)
+        mac_issued_at = macaroon_payload.get("issued_at")
+        mac_expires_at = macaroon_payload.get("expires_at")
+        max_allowed_remaining = DEFAULT_L402_EXPIRY_SEC + DEFAULT_L402_MAX_EXPIRY_SKEW_SEC
+        if mac_issued_at is not None:
+            if type(mac_issued_at) is not int or mac_issued_at < 0 or mac_issued_at > MAX_INT:
+                raise SubcentError("E_L402_INVALID", "Invalid L402 macaroon issued_at")
+            if mac_issued_at > now + DEFAULT_L402_MAX_ISSUED_SKEW_SEC:
+                raise SubcentError(
+                    "E_L402_INVALID",
+                    f"L402 macaroon issued_at exceeds {DEFAULT_L402_MAX_ISSUED_SKEW_SEC}s clock skew limit",
+                )
+        if mac_expires_at is not None:
+            if type(mac_expires_at) is not int or mac_expires_at <= 0 or mac_expires_at > MAX_INT:
+                raise SubcentError("E_L402_INVALID", "Invalid L402 macaroon expires_at")
+            if mac_expires_at - now > max_allowed_remaining:
+                raise SubcentError(
+                    "E_L402_INVALID",
+                    f"L402 macaroon expiry exceeds {max_allowed_remaining}s upper bound",
+                )
+        if mac_issued_at is not None and mac_expires_at is not None:
+            if mac_issued_at >= mac_expires_at:
+                raise SubcentError("E_L402_INVALID", "L402 macaroon issued_at must precede expires_at")
+            if mac_expires_at - mac_issued_at > max_allowed_remaining:
+                raise SubcentError(
+                    "E_L402_INVALID",
+                    f"L402 macaroon expiry exceeds {max_allowed_remaining}s upper bound",
+                )
         schema_json = strict_jcs_bytes(dict(schema), utf16_keys=True)
         expected_schema_sha256 = compute_schema_sha256(strict_json_loads(schema_json))
         if macaroon_payload["schema_sha256"] != expected_schema_sha256:
@@ -1196,6 +1249,7 @@ class ClearingLedger:
                     receipt=cached_receipt,
                 )
 
+            paid_grace_sec = 0 if is_hold else self._l402_paid_grace_sec
             bolt11_expired_exc: SubcentError | None = None
             parsed_bolt11 = None
             try:
@@ -1207,6 +1261,7 @@ class ClearingLedger:
                     hold_invoice=bool(is_hold or backend.hold_invoice),
                     now_sec=now,
                     min_remaining_sec=0,
+                    post_expiry_grace_sec=paid_grace_sec,
                     expected_payment_rail=payment_rail,
                 )
             except SubcentError as exc:
@@ -1214,6 +1269,23 @@ class ClearingLedger:
                     bolt11_expired_exc = exc
                 else:
                     raise
+
+            if not is_hold:
+                assert parsed_bolt11 is not None
+                std_expiry_candidates: list[int] = [parsed_bolt11.expires_at]
+                if type(mac_expires_at) is int:
+                    std_expiry_candidates.append(mac_expires_at)
+                if type(row_expires_at) is int:
+                    std_expiry_candidates.append(row_expires_at)
+                effective_expires_at = min(std_expiry_candidates)
+                if paid_grace_sec > 0:
+                    if now > effective_expires_at + paid_grace_sec:
+                        raise SubcentError(
+                            "E_L402_INVALID",
+                            "L402 invoice expired beyond post-expiry grace window",
+                        )
+                elif now >= effective_expires_at:
+                    raise SubcentError("E_L402_INVALID", "L402 invoice expired")
 
             hold_needs_settle = False
             if is_hold:

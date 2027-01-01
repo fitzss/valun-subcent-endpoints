@@ -216,7 +216,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
     sample_ph_hex = sample_parsed.payment_hash.hex()
     sample_now = sample_parsed.timestamp + 10
 
-    # Standard non-hold providers accept the real phoenixd mainnet invoice
+    # Standard non-hold providers accept the real phoenixd mainnet invoice (24h expiry fixture)
     for provider in ("phoenixd", "lnbits", "lnd"):
         parsed, rail = validate_l402_bolt11(
             PHOENIXD_SAMPLE_MAINNET_INVOICE,
@@ -227,6 +227,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
             expected_network="bc",
             expected_payment_rail="l402-mainnet",
             now_sec=sample_now,
+            max_expiry_sec=sample_parsed.expiry,
         )
         assert parsed.feature_bits == frozenset(PHOENIXD_FEATURE_PROFILE)
         assert rail == "l402-mainnet"
@@ -240,6 +241,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
         provider_name="lnd",
         hold_invoice=True,
         now_sec=sample_now,
+        max_expiry_sec=sample_parsed.expiry,
     )
     assert hold_parsed.feature_bits == frozenset(PHOENIXD_FEATURE_PROFILE)
     assert hold_rail == "l402-mainnet"
@@ -252,6 +254,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
                 provider_name=non_lnd_provider,
                 hold_invoice=True,
                 now_sec=sample_now,
+                max_expiry_sec=sample_parsed.expiry,
             )
 
     # Corrupted Bech32 checksum strictly rejected
@@ -263,6 +266,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
             expected_payment_hash_hex=sample_ph_hex,
             provider_name="phoenixd",
             now_sec=sample_now,
+            max_expiry_sec=sample_parsed.expiry,
         )
 
     # Wrong network strictly rejected
@@ -274,6 +278,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
             provider_name="phoenixd",
             expected_network="tb",
             now_sec=sample_now,
+            max_expiry_sec=sample_parsed.expiry,
         )
 
     # Remaining expiry < 120s strictly rejected; exact 120s passes
@@ -284,6 +289,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
             expected_payment_hash_hex=sample_ph_hex,
             provider_name="phoenixd",
             now_sec=sample_parsed.expires_at - 119,
+            max_expiry_sec=sample_parsed.expiry,
         )
     validate_l402_bolt11(
         PHOENIXD_SAMPLE_MAINNET_INVOICE,
@@ -291,6 +297,7 @@ def test_phoenixd_feature_bit_profile_and_strict_rejections():
         expected_payment_hash_hex=sample_ph_hex,
         provider_name="phoenixd",
         now_sec=sample_parsed.expires_at - 120,
+        max_expiry_sec=sample_parsed.expiry,
     )
 
     now = int(time.time())

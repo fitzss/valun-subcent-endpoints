@@ -20,7 +20,7 @@ from server._valun_loader import KeyPair, encode_test_bolt11
 from server.app import SubcentServerApp, create_http_server
 from server.errors import SubcentError
 from server.ledger import ClearingLedger, sign_tab_settle
-from server.lightning_rail import CreatedInvoice, MockLightningBackend
+from server.lightning_rail import CreatedInvoice, DEFAULT_L402_PAID_GRACE_SEC, MockLightningBackend
 from server.protocol import MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS
 from server.receipts import CALL_RECEIPT_SCHEMA, build_receipt, verify_receipt_offline
 from server.tools import TOOLS_BY_NAME
@@ -129,11 +129,17 @@ def test_f_high_01_prune_expired_l402_pending():
             args=ARGS["extract"], schema=EXTRACT.output_schema, now_sec=t0 + 1,
         )
 
-        # At t0 + 240, inv_old is expired (expires_at = t0 + 180), inv_live is unexpired, inv_paid is SETTLED.
-        inv_new = backend.create_invoice(amount_sats=3, memo="new", expiry_sec=600, now_sec=t0 + 240)
+        # At t0 + 240, inv_old (expires_at = t0 + 180) is still within its F-HIGH-05 paid-preimage
+        # post-expiry grace window (3600s), so pruning retains it until expires_at + grace < now.
+        assert ledger.prune_expired_l402_pending(now_sec=t0 + 240) == 0
+
+        # Once past inv_old's grace window (t0 + 180 + 3600 + 1 = t0 + 3781), inv_old is pruned,
+        # inv_live (expires_at = t0 + 600, grace ends t0 + 4200) is retained, and inv_paid (SETTLED) is never pruned.
+        t_after_grace = t0 + 180 + DEFAULT_L402_PAID_GRACE_SEC + 1
+        inv_new = backend.create_invoice(amount_sats=3, memo="new", expiry_sec=600, now_sec=t_after_grace)
         ledger.register_l402_invoice(
             inv_new, endpoint=EXTRACT.path, tool_name=EXTRACT.name, transport="http",
-            amount_micro=PRICE, schema_sha256=EXTRACT.schema_sha256, now_sec=t0 + 240,
+            amount_micro=PRICE, schema_sha256=EXTRACT.schema_sha256, now_sec=t_after_grace,
         )
         rows = {
             r["payment_hash"]: r["status"]

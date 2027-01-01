@@ -154,8 +154,6 @@ class RetainedPaymentLocks(AssertionError):
     pass
 
 
-@pytest.mark.xfail(strict=True, raises=RetainedPaymentLocks,
-                   reason="manual_review_only: the ledger retains each redeemed hash's lock")
 def test_redeemed_payment_locks_are_released():
     with lightning() as (server, backend, _):
         for _ in range(8):

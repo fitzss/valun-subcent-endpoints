@@ -72,7 +72,7 @@ def test_stats_during_exact_cap_race_and_settlement(tmp_path):
             assert stats["gross_micro_calls"] == limit and stats["tabs_open"] == 1
             assert stats == snapshots[0][2]
 
-        tab = {"tab_id": client.tab_id}
+        tab = client.sign_settle()
         settled = burst(server, lambda _: request(server, "/v1/tabs/settle", tab))
         for status, head, data in settled:
             assert status == 200 and data == settled[0][2]

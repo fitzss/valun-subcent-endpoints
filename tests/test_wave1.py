@@ -396,11 +396,8 @@ class LedgerTests(unittest.TestCase):
         barrier = threading.Barrier(32, timeout=20)
 
         def burst(seq):
-            def tool():
-                barrier.wait()
-                return {"n": seq}
-
-            return run_call(ledgers[seq % 8], vouchers[seq], n=seq, execute=tool)
+            barrier.wait()
+            return run_call(ledgers[seq % 8], vouchers[seq], n=seq, execute=lambda: {"n": seq})
 
         vouchers = {i: voucher(i) for i in range(1, 33)}
         with ThreadPoolExecutor(max_workers=32) as workers:
@@ -444,12 +441,11 @@ class LedgerTests(unittest.TestCase):
         barrier = threading.Barrier(32, timeout=20)
 
         def retry(seq):
-            def tool():
-                barrier.wait()
-                return {"n": seq}
-
+            barrier.wait()
             try:
-                return run_call(self.db, voucher(seq), execute=tool, idempotency_key="shared-action")
+                return run_call(
+                    self.db, voucher(seq), execute=lambda: {"n": seq}, idempotency_key="shared-action"
+                )
             except SubcentError as exc:
                 self.assertEqual(exc.code, "E_RETRY_LOOP_DETECTED")
                 return exc.details

@@ -1,16 +1,18 @@
 """Signed public receipts. Both construction and offline verification use the same allowlists."""
 
+import base64
 import hmac
 import re
+import zlib
 from urllib.parse import unquote
 
 from . import CARD_FLOOR_30C_MICRO, ENDPOINT_PRICES, MPP_CARD_FLOOR_50C_MICRO
 from ._valun_loader import (
-    MAX_PROOF_FRAGMENT_CHARS, KeyPair, decode_proof_fragment, domain_hash_jcs_sha256,
-    encode_proof_fragment, schnorr_sign, schnorr_verify_ct,
+    MAX_PROOF_BUNDLE_BYTES, MAX_PROOF_FRAGMENT_CHARS, KeyPair, decode_proof_fragment,
+    domain_hash_jcs_sha256, encode_proof_fragment, schnorr_sign, schnorr_verify_ct,
 )
 from .errors import SubcentError
-from .jcs_strict import MAX_INT, is_digest, require_int
+from .jcs_strict import MAX_INT, is_digest, require_int, strict_jcs_bytes
 
 CALL_RECEIPT_SCHEMA = "valun-subcent-call-receipt/1"
 L402_RECEIPT_SCHEMA = "valun-subcent-l402-receipt/1"
@@ -206,7 +208,17 @@ def verify_receipt_offline(
     _check(re.fullmatch(r"v1z\.[A-Za-z0-9_-]+", fragment))
     _check(fragment_or_url.isprintable() and fragment_or_url == fragment_or_url.strip())
     try:
+        payload_b64 = fragment[4:]
+        compressed = base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4))
+        _check(base64.urlsafe_b64encode(compressed).rstrip(b"=").decode("ascii") == payload_b64)
+        decomp = zlib.decompressobj(wbits=-15)
+        raw_bytes = decomp.decompress(compressed, MAX_PROOF_BUNDLE_BYTES + 1)
+        if len(raw_bytes) <= MAX_PROOF_BUNDLE_BYTES:
+            raw_bytes += decomp.flush(MAX_PROOF_BUNDLE_BYTES + 1 - len(raw_bytes))
+        _check(len(raw_bytes) <= MAX_PROOF_BUNDLE_BYTES and not decomp.unconsumed_tail
+               and decomp.eof and not decomp.unused_data)
         bundle = decode_proof_fragment(fragment_or_url)
+        _check(type(bundle) is dict and raw_bytes == strict_jcs_bytes(bundle, utf16_keys=True))
         _check(set(bundle) == _BUNDLE)
         schema, payload = bundle["schema"], bundle["payload"]
         _check_payload(schema, payload)
@@ -221,5 +233,5 @@ def verify_receipt_offline(
         return _result(bundle, fragment)
     except SubcentError:
         raise
-    except (TypeError, ValueError, RecursionError) as exc:
+    except (TypeError, ValueError, RecursionError, zlib.error) as exc:
         raise SubcentError("E_BUNDLE_FORMAT", "Malformed receipt fragment") from exc

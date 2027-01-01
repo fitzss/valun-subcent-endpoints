@@ -139,7 +139,7 @@ class Wave3(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(verify_proof_offline(h["X-Valun-Proof"])["payload"]["protocol"], rail)
             self.assertEqual(request(server, path, args, headers)[0], 409)
-            receipt = request(server, "/v1/tabs/settle", {"tab_id": client.tab_id})[2]
+            receipt = request(server, "/v1/tabs/settle", client.sign_settle())[2]
             self.assertEqual(verify_proof_offline(receipt["verify_url"])["payload"]["total_micro"], 2000)
         self.assertEqual(paid.get_stats()["calls_by_endpoint"], {paid.endpoint: 4})
         self.assertEqual(request(server, "/receipt/latest")[2]["kind"], "settlement")
@@ -186,7 +186,7 @@ class Wave3(unittest.TestCase):
               rail === 'mpp' ? client.buildMppHeaders(v) : client.buildTabHeaders(v)
             const response = rail === 'mcp' ? await post('/mcp',{id:7,jsonrpc:'2.0',method:'tools/call',
               params:{name:toolName,arguments:args}},headers) : await post(endpoint,args,headers)
-            const batch = await post('/v1/tabs/settle',{tab_id:client.tabId})
+            const batch = await post('/v1/tabs/settle',client.signSettle())
             for (const r of [response,batch]) {
               const checked = verifyProofOffline(r.headers.get('x-valun-verify-url'),{expectedServerPubkeyHex:pub})
               if (r.headers.get('x-valun-proof') !== checked.proof_fragment) throw Error('header mismatch')

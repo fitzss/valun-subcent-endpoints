@@ -13,7 +13,7 @@ from server._valun_loader import KeyPair
 from server.app import SubcentServerApp, create_http_server, _SECURITY, _LIMIT, _INFO, _rpc_error
 from server.errors import SubcentError
 from server.jcs_strict import compute_schema_sha256, require_int, strict_jcs_bytes, strict_json_loads
-from server.ledger import ClearingLedger, sign_voucher
+from server.ledger import ClearingLedger, sign_tab_settle, sign_voucher
 from server.protocol import MCP_PROTOCOL_VERSION
 from server.receipts import verify_receipt_offline as verify_proof_offline
 from server.tools import ToolSpec
@@ -43,6 +43,9 @@ class TabClient:
         if action_ref is not None:
             fields["action_ref"] = action_ref
         return sign_voucher(self.key_pair, fields)
+
+    def sign_settle(self):
+        return sign_tab_settle(self.key_pair, self.tab_id)
 
     @staticmethod
     def build_tab_headers(voucher):

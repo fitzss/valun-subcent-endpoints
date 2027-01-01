@@ -33,6 +33,11 @@ from .receipts import (
 _MASK = (1 << 64) - 1
 VOUCHER_SCHEMA = "valun-subcent-voucher/1"
 META_VOUCHER_SCHEMA = "valun-meta-voucher/1"
+TAB_SETTLE_SCHEMA = "valun-subcent-tab-settle/1"
+DEFAULT_MAX_L402_LOCKS = 4096
+DEFAULT_MAX_TAB_LOCKS = 4096
+DEFAULT_L402_PRUNE_INTERVAL_SEC = 60
+DEFAULT_L402_PENDING_TTL_SEC = 600
 _REQUIRED = {
     "schema", "tab_id", "seq", "seq_max", "endpoint", "tool_name", "amount_micro",
     "unit", "rail", "network", "expected_schema_sha256", "issued_at", "signature_hex",
@@ -132,6 +137,47 @@ def verify_voucher(
     return v
 
 
+def _settle_digest(tab_id: str, payer_pubkey_hex: str) -> bytes:
+    data = strict_jcs_bytes(
+        {"tab_id": tab_id, "payer_pubkey_hex": payer_pubkey_hex}, utf16_keys=True
+    )
+    return blake2b256(TAB_SETTLE_SCHEMA.encode("ascii") + b"\x00" + data)
+
+
+def sign_tab_settle(payer_kp: KeyPair, tab_id: str) -> dict:
+    if not _matches(tab_id, r"[ -~]{1,128}"):
+        raise SubcentError("E_INVALID_INPUT", "Invalid tab identifier")
+    payer_pubkey_hex = payer_kp.pubkey.hex()
+    sig = schnorr_sign(
+        _settle_digest(tab_id, payer_pubkey_hex), payer_kp.secret_bytes, payer_kp.pubkey
+    ).hex()
+    return {
+        "tab_id": tab_id,
+        "payer_pubkey_hex": payer_pubkey_hex,
+        "signature_hex": sig,
+    }
+
+
+def verify_tab_settle(payload: Mapping[str, Any]) -> tuple[str, str]:
+    if not isinstance(payload, Mapping) or payload.keys() - {"tab_id", "payer_pubkey_hex", "signature_hex"}:
+        raise SubcentError("E_INVALID_INPUT", "Invalid settlement request fields")
+    tab_id = payload.get("tab_id")
+    if not _matches(tab_id, r"[ -~]{1,128}"):
+        raise SubcentError("E_INVALID_INPUT", "Invalid tab identifier")
+    payer_pubkey_hex = payload.get("payer_pubkey_hex")
+    signature_hex = payload.get("signature_hex")
+    if (not _matches(payer_pubkey_hex, r"0[23][0-9a-f]{64}")
+            or not _matches(signature_hex, r"[0-9a-f]{130}")):
+        raise SubcentError("E_SETTLE_UNAUTHORIZED", "Valid payer settlement signature required")
+    if not schnorr_verify_ct(
+        bytes.fromhex(signature_hex),
+        _settle_digest(tab_id, payer_pubkey_hex),
+        bytes.fromhex(payer_pubkey_hex),
+    ):
+        raise SubcentError("E_SETTLE_UNAUTHORIZED", "Invalid payer settlement signature")
+    return tab_id, payer_pubkey_hex
+
+
 _TABLES = (
     """CREATE TABLE IF NOT EXISTS server_meta(
         id INTEGER PRIMARY KEY CHECK(id=1), server_pubkey_hex TEXT NOT NULL,
@@ -143,7 +189,8 @@ _TABLES = (
         hwm_seq INTEGER NOT NULL, seen_mask_hex TEXT NOT NULL CHECK(length(seen_mask_hex)=16),
         calls_count INTEGER NOT NULL, total_micro INTEGER NOT NULL,
         status TEXT NOT NULL CHECK(status IN ('OPEN','SETTLED')), created_at INTEGER NOT NULL,
-        settled_at INTEGER, settlement_receipt_json TEXT
+        settled_at INTEGER, settlement_receipt_json TEXT,
+        is_benchmark INTEGER NOT NULL DEFAULT 0 CHECK(is_benchmark IN (0,1))
     )""",
     """CREATE TABLE IF NOT EXISTS calls(
         tab_id TEXT NOT NULL REFERENCES tabs(tab_id), seq INTEGER NOT NULL,
@@ -174,7 +221,9 @@ _TABLES = (
         status TEXT NOT NULL CHECK(status IN ('PENDING','SETTLED','CANCELLED')),
         bolt11 TEXT NOT NULL, hold_preimage_hex TEXT, schema_sha256 TEXT NOT NULL,
         input_sha256 TEXT, output_sha256 TEXT, receipt_fragment TEXT,
-        created_at INTEGER NOT NULL, settled_at INTEGER
+        created_at INTEGER NOT NULL, settled_at INTEGER,
+        expires_at INTEGER,
+        is_benchmark INTEGER NOT NULL DEFAULT 0 CHECK(is_benchmark IN (0,1))
     )""",
 )
 
@@ -194,6 +243,23 @@ def parse_benchmark_pubkeys(raw: str | Iterable[str] | None = None) -> frozenset
             raise SubcentError("E_INVALID_INPUT", "Invalid benchmark pubkey format")
         keys.add(cleaned)
     return frozenset(keys)
+
+
+def parse_benchmark_payment_hashes(raw: str | Iterable[str] | None = None) -> frozenset[str]:
+    if raw is None:
+        raw = os.getenv("VALUN_BENCHMARK_PAYMENT_HASHES", "")
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    hashes: set[str] = set()
+    for item in items:
+        if type(item) is not str:
+            raise SubcentError("E_INVALID_INPUT", "Invalid benchmark payment hash")
+        cleaned = item.strip().lower()
+        if not cleaned:
+            continue
+        if not is_digest(cleaned):
+            raise SubcentError("E_INVALID_INPUT", "Invalid benchmark payment hash format")
+        hashes.add(cleaned)
+    return frozenset(hashes)
 
 
 def _now(now_sec=None):
@@ -241,6 +307,7 @@ class _Call:
     action_ref: str
     now_sec: int
     expected_cumulative_micro: int | None = None
+    is_benchmark: bool = False
 
 
 class ClearingLedger:
@@ -248,14 +315,32 @@ class ClearingLedger:
 
     def __init__(self, db_path: str | Path, *, server_kp: KeyPair | None = None,
                  endpoint_prices: Mapping[str, int] | None = None,
-                 benchmark_pubkeys: str | Iterable[str] | None = None):
+                 benchmark_pubkeys: str | Iterable[str] | None = None,
+                 benchmark_payment_hashes: str | Iterable[str] | None = None,
+                 max_l402_locks: int = DEFAULT_MAX_L402_LOCKS,
+                 max_tab_locks: int = DEFAULT_MAX_TAB_LOCKS,
+                 l402_prune_interval_sec: int = DEFAULT_L402_PRUNE_INTERVAL_SEC,
+                 l402_pending_ttl_sec: int = DEFAULT_L402_PENDING_TTL_SEC):
         prices = ENDPOINT_PRICES if endpoint_prices is None else endpoint_prices
         if not isinstance(prices, Mapping) or not prices:
             raise SubcentError("E_INVALID_INPUT", "Expected a price table")
         self.endpoint_prices = MappingProxyType(dict(prices))
         self.benchmark_pubkeys = parse_benchmark_pubkeys(benchmark_pubkeys)
+        self.benchmark_payment_hashes = parse_benchmark_payment_hashes(benchmark_payment_hashes)
+        self._max_l402_locks = require_int(max_l402_locks, name="max_l402_locks")
+        self._max_tab_locks = require_int(max_tab_locks, name="max_tab_locks")
+        self._l402_prune_interval_sec = require_int(
+            l402_prune_interval_sec, name="l402_prune_interval_sec", allow_zero=True
+        )
+        self._l402_pending_ttl_sec = require_int(l402_pending_ttl_sec, name="l402_pending_ttl_sec")
         self._l402_locks_guard = threading.Lock()
         self._l402_locks: dict[str, threading.Lock] = {}
+        self._l402_lock_refs: dict[str, int] = {}
+        self._tab_locks_guard = threading.Lock()
+        self._tab_locks: dict[str, threading.Lock] = {}
+        self._tab_lock_refs: dict[str, int] = {}
+        self._last_l402_prune = 0
+        self._l402_since_prune = 0
         for path, price in self.endpoint_prices.items():
             require_int(price, name="price_micro")
             if (not _matches(path, r"/[A-Za-z0-9_./-]{1,255}")
@@ -274,6 +359,14 @@ class ClearingLedger:
             with self._transaction() as db:
                 for statement in _TABLES:
                     db.execute(statement)
+                tab_cols = {r[1] for r in db.execute("PRAGMA table_info(tabs)").fetchall()}
+                if "is_benchmark" not in tab_cols:
+                    db.execute("ALTER TABLE tabs ADD COLUMN is_benchmark INTEGER NOT NULL DEFAULT 0")
+                l402_cols = {r[1] for r in db.execute("PRAGMA table_info(l402_payments)").fetchall()}
+                if "expires_at" not in l402_cols:
+                    db.execute("ALTER TABLE l402_payments ADD COLUMN expires_at INTEGER")
+                if "is_benchmark" not in l402_cols:
+                    db.execute("ALTER TABLE l402_payments ADD COLUMN is_benchmark INTEGER NOT NULL DEFAULT 0")
                 row = db.execute("SELECT * FROM server_meta WHERE id=1").fetchone()
                 if row is None:
                     self.server_kp = server_kp or KeyPair.generate()
@@ -389,7 +482,7 @@ class ClearingLedger:
         self, voucher: Mapping, *, endpoint: str, tool_name: str, args: Mapping, schema: Mapping,
         protocol: str = "http", amount_micro: int | None = None,
         idempotency_key: str | None = None, now_sec: int | None = None,
-        expected_cumulative_micro: int | None = None,
+        expected_cumulative_micro: int | None = None, is_benchmark: bool = False,
     ) -> _Call:
         """Authenticate against server-selected route, price and schema. No spend is reserved."""
         if (type(endpoint) is not str or endpoint not in self.endpoint_prices
@@ -416,37 +509,71 @@ class ClearingLedger:
         )
         _voucher_check(v.get("action_ref", action) == action, "Action commitment mismatch")
         call = _Call(MappingProxyType(v), protocol, args_json, schema_json, action, now,
-                     expected_cumulative_micro)
+                     expected_cumulative_micro, bool(is_benchmark))
         with self._checked_tab(call):
             return call
+
+    @contextmanager
+    def _tab_lock(self, tab_id: str):
+        with self._tab_locks_guard:
+            lock = self._tab_locks.get(tab_id)
+            if lock is None:
+                if len(self._tab_locks) >= self._max_tab_locks:
+                    raise SubcentError("E_RATE_LIMITED", "Too many concurrent tab operations")
+                lock = threading.Lock()
+                self._tab_locks[tab_id] = lock
+                self._tab_lock_refs[tab_id] = 0
+            self._tab_lock_refs[tab_id] += 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._tab_locks_guard:
+                remaining = self._tab_lock_refs.get(tab_id, 0) - 1
+                if remaining <= 0:
+                    self._tab_lock_refs.pop(tab_id, None)
+                    if self._tab_locks.get(tab_id) is lock:
+                        self._tab_locks.pop(tab_id, None)
+                else:
+                    self._tab_lock_refs[tab_id] = remaining
 
     def record_paid_call(
         self, voucher: Mapping, *, execute: Callable, endpoint: str, tool_name: str,
         args: Mapping, schema: Mapping, protocol: str = "http", amount_micro: int | None = None,
         idempotency_key: str | None = None, now_sec: int | None = None,
-        expected_cumulative_micro: int | None = None,
+        expected_cumulative_micro: int | None = None, is_benchmark: bool = False,
     ) -> dict:
         """Run execute(args) or a zero-argument callback exactly once after preflight."""
-        call = self.preflight_tab_call(
-            voucher, endpoint=endpoint, tool_name=tool_name, args=args, schema=schema,
-            protocol=protocol, amount_micro=amount_micro, idempotency_key=idempotency_key,
-            now_sec=now_sec, expected_cumulative_micro=expected_cumulative_micro,
-        )
-        # Determine arity before invocation. A tool's own TypeError must never trigger a retry.
-        signature = inspect.signature(execute)
-        try:
-            signature.bind()
-        except TypeError:
-            inputs = (strict_json_loads(call.args_json),)
-        else:
-            inputs = ()
-        try:
-            payload = execute(*inputs)
-        except SubcentError as exc:
-            if exc.code == "E_SSRF_BLOCKED":
-                self.record_ssrf_block()
-            raise
-        return self.commit_paid_call(call, payload)
+        tab_id = voucher.get("tab_id") if isinstance(voucher, Mapping) else None
+        if not _matches(tab_id, r"[ -~]{1,128}"):
+            self.preflight_tab_call(
+                voucher, endpoint=endpoint, tool_name=tool_name, args=args, schema=schema,
+                protocol=protocol, amount_micro=amount_micro, idempotency_key=idempotency_key,
+                now_sec=now_sec, expected_cumulative_micro=expected_cumulative_micro,
+                is_benchmark=is_benchmark,
+            )
+        with self._tab_lock(tab_id):
+            call = self.preflight_tab_call(
+                voucher, endpoint=endpoint, tool_name=tool_name, args=args, schema=schema,
+                protocol=protocol, amount_micro=amount_micro, idempotency_key=idempotency_key,
+                now_sec=now_sec, expected_cumulative_micro=expected_cumulative_micro,
+                is_benchmark=is_benchmark,
+            )
+            # Determine arity before invocation. A tool's own TypeError must never trigger a retry.
+            signature = inspect.signature(execute)
+            try:
+                signature.bind()
+            except TypeError:
+                inputs = (strict_json_loads(call.args_json),)
+            else:
+                inputs = ()
+            try:
+                payload = execute(*inputs)
+            except SubcentError as exc:
+                if exc.code == "E_SSRF_BLOCKED":
+                    self.record_ssrf_block()
+                raise
+            return self.commit_paid_call(call, payload)
 
     authorize_and_reserve_or_dedupe = record_paid_call
 
@@ -481,13 +608,14 @@ class ClearingLedger:
             response_json = output.decode("utf-8")
             db.execute(
                 """INSERT INTO tabs(tab_id,payer_pubkey_hex,rail,network,seq_max,tab_cap_micro,
-                   hwm_seq,seen_mask_hex,calls_count,total_micro,status,created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,'OPEN',?) ON CONFLICT(tab_id) DO UPDATE SET
+                   hwm_seq,seen_mask_hex,calls_count,total_micro,status,created_at,is_benchmark)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,'OPEN',?,?) ON CONFLICT(tab_id) DO UPDATE SET
                    hwm_seq=excluded.hwm_seq,seen_mask_hex=excluded.seen_mask_hex,
-                   calls_count=excluded.calls_count,total_micro=excluded.total_micro""",
+                   calls_count=excluded.calls_count,total_micro=excluded.total_micro,
+                   is_benchmark=MAX(tabs.is_benchmark, excluded.is_benchmark)""",
                 (tab_id, v[_key_field(v["schema"])], v["rail"], v["network"], v["seq_max"],
                  state["tab_cap_micro"], state["hwm_seq"], state["seen_mask_hex"],
-                 state["calls_count"], state["total_micro"], now),
+                 state["calls_count"], state["total_micro"], now, 1 if call.is_benchmark else 0),
             )
             db.execute(
                 """INSERT INTO calls(tab_id,seq,endpoint,tool_name,protocol,rail,amount_micro,
@@ -519,7 +647,7 @@ class ClearingLedger:
         if not _matches(tab_id, r"[ -~]{1,128}"):
             raise SubcentError("E_INVALID_INPUT", "Invalid tab identifier")
         now = _now(now_sec)
-        with self._transaction() as db:
+        with self._tab_lock(tab_id), self._transaction() as db:
             tab = db.execute("SELECT * FROM tabs WHERE tab_id=?", (tab_id,)).fetchone()
             if tab is None:
                 raise SubcentError("E_TAB_NOT_FOUND", "Unknown tab")
@@ -562,13 +690,54 @@ class ClearingLedger:
             _save_latest(db, "settlement", receipt, now)
             return result
 
-    def _l402_lock(self, payment_hash_hex: str) -> threading.Lock:
+    @contextmanager
+    def _l402_lock(self, payment_hash_hex: str):
         with self._l402_locks_guard:
             lock = self._l402_locks.get(payment_hash_hex)
             if lock is None:
+                if len(self._l402_locks) >= self._max_l402_locks:
+                    raise SubcentError("E_RATE_LIMITED", "Too many concurrent Lightning redemptions")
                 lock = threading.Lock()
                 self._l402_locks[payment_hash_hex] = lock
-            return lock
+                self._l402_lock_refs[payment_hash_hex] = 0
+            self._l402_lock_refs[payment_hash_hex] += 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._l402_locks_guard:
+                remaining = self._l402_lock_refs.get(payment_hash_hex, 0) - 1
+                if remaining <= 0:
+                    self._l402_lock_refs.pop(payment_hash_hex, None)
+                    if self._l402_locks.get(payment_hash_hex) is lock:
+                        self._l402_locks.pop(payment_hash_hex, None)
+                else:
+                    self._l402_lock_refs[payment_hash_hex] = remaining
+
+    def _prune_expired_l402_pending_in_tx(self, db, now: int) -> int:
+        cur = db.execute(
+            """DELETE FROM l402_payments
+               WHERE status='PENDING' AND COALESCE(expires_at, created_at + ?) <= ?""",
+            (self._l402_pending_ttl_sec, now),
+        )
+        self._last_l402_prune = now
+        self._l402_since_prune = 0
+        return cur.rowcount
+
+    def prune_expired_l402_pending(self, *, now_sec: int | None = None) -> int:
+        now = _now(now_sec)
+        with self._transaction() as db:
+            return self._prune_expired_l402_pending_in_tx(db, now)
+
+    def mark_l402_benchmark(self, payment_hash_hex: str) -> bool:
+        if not is_digest(payment_hash_hex):
+            raise SubcentError("E_INVALID_INPUT", "Invalid payment hash")
+        with self._transaction() as db:
+            cur = db.execute(
+                "UPDATE l402_payments SET is_benchmark=1 WHERE payment_hash=?",
+                (payment_hash_hex,),
+            )
+            return cur.rowcount == 1
 
     def register_l402_invoice(
         self,
@@ -580,6 +749,7 @@ class ClearingLedger:
         amount_micro: int,
         schema_sha256: str,
         now_sec: int | None = None,
+        is_benchmark: bool = False,
     ) -> None:
         if (
             endpoint not in self.endpoint_prices
@@ -591,18 +761,25 @@ class ClearingLedger:
         ):
             raise SubcentError("E_INVALID_INPUT", "Invalid L402 invoice registration")
         now = _now(now_sec)
+        expires_at = require_int(invoice.expires_at, name="expires_at", allow_zero=True)
         with self._transaction() as db:
+            self._l402_since_prune += 1
+            if (self._last_l402_prune == 0
+                    or now - self._last_l402_prune >= self._l402_prune_interval_sec
+                    or self._l402_since_prune >= 128):
+                self._prune_expired_l402_pending_in_tx(db, now)
             db.execute(
                 """INSERT INTO l402_payments(
                    payment_hash,endpoint,tool_name,protocol,transport,payment_rail,
                    amount_micro,amount_sats,hold_invoice,status,bolt11,hold_preimage_hex,
-                   schema_sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?,?,?,?)""",
+                   schema_sha256,created_at,expires_at,is_benchmark)
+                   VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?,?,?,?,?,?)""",
                 (
                     invoice.payment_hash_hex, endpoint, tool_name, "l402", transport,
                     invoice.payment_rail, amount_micro, invoice.amount_sats,
                     1 if invoice.is_hold else 0, invoice.bolt11,
                     invoice.preimage_hex if invoice.is_hold else None,
-                    schema_sha256, now,
+                    schema_sha256, now, expires_at, 1 if is_benchmark else 0,
                 ),
             )
 
@@ -638,6 +815,7 @@ class ClearingLedger:
         args: Mapping[str, Any],
         schema: Mapping[str, Any],
         now_sec: int | None = None,
+        is_benchmark: bool = False,
     ) -> dict:
         if (
             type(endpoint) is not str
@@ -804,9 +982,11 @@ class ClearingLedger:
                     db.execute(
                         """UPDATE l402_payments
                            SET status='SETTLED', hold_preimage_hex=NULL, input_sha256=?,
-                               output_sha256=?, receipt_fragment=?, settled_at=?
+                               output_sha256=?, receipt_fragment=?, settled_at=?,
+                               is_benchmark=MAX(is_benchmark, ?)
                            WHERE payment_hash=?""",
-                        (public["input_sha256"], public["output_sha256"], fragment, now, payment_hash_hex),
+                        (public["input_sha256"], public["output_sha256"], fragment, now,
+                         1 if is_benchmark else 0, payment_hash_hex),
                     )
                     _bump(db, "gross_micro_calls")
                     _bump(db, "gross_volume_micro", amount_micro)
@@ -846,15 +1026,14 @@ class ClearingLedger:
             opened = db.execute("SELECT COUNT(*) FROM tabs WHERE status='OPEN'").fetchone()[0]
             latest = db.execute("SELECT proof_fragment FROM latest_receipt WHERE id=1").fetchone()
             tab_rows = db.execute(
-                """SELECT t.payer_pubkey_hex, COUNT(*) AS cnt, COALESCE(SUM(c.amount_micro), 0) AS vol
+                """SELECT t.payer_pubkey_hex, t.is_benchmark, COUNT(*) AS cnt,
+                          COALESCE(SUM(c.amount_micro), 0) AS vol
                    FROM calls c JOIN tabs t ON c.tab_id = t.tab_id
-                   GROUP BY t.payer_pubkey_hex"""
+                   GROUP BY t.payer_pubkey_hex, t.is_benchmark"""
             ).fetchall()
             l402_rows = db.execute(
-                """SELECT payment_rail, COUNT(*) AS cnt, COALESCE(SUM(amount_micro), 0) AS vol,
-                          COALESCE(SUM(amount_sats), 0) AS sats
-                   FROM l402_payments WHERE status='SETTLED'
-                   GROUP BY payment_rail"""
+                """SELECT payment_hash, payment_rail, amount_micro, amount_sats, is_benchmark
+                   FROM l402_payments WHERE status='SETTLED'"""
             ).fetchall()
         gross = counters.get("gross_micro_calls", 0)
         settled = counters.get("tabs_settled", 0)
@@ -869,33 +1048,44 @@ class ClearingLedger:
             "l402-mock": 0,
             "x402-testnet": 0,
         }
-        bench_calls = bench_vol = bench_sats = bench_pubkeys = 0
-        ext_calls = ext_vol = ext_sats = ext_pubkeys = 0
+        bench_calls = bench_vol = bench_sats = 0
+        ext_calls = ext_vol = ext_sats = 0
+        bench_pubkey_set: set[str] = set()
+        ext_pubkey_set: set[str] = set()
         for row in tab_rows:
             cnt = int(row["cnt"])
             vol = int(row["vol"])
+            payer = row["payer_pubkey_hex"]
             calls_by_payment_rail["x402-testnet"] += cnt
-            if row["payer_pubkey_hex"] in self.benchmark_pubkeys:
+            if (payer in self.benchmark_pubkeys
+                    or payer == self.server_pubkey_hex
+                    or bool(row["is_benchmark"])):
                 bench_calls += cnt
                 bench_vol += vol
-                bench_pubkeys += 1
+                bench_pubkey_set.add(payer)
             else:
                 ext_calls += cnt
                 ext_vol += vol
-                ext_pubkeys += 1
+                ext_pubkey_set.add(payer)
+        bench_pubkeys = len(bench_pubkey_set)
+        ext_pubkeys = len(ext_pubkey_set)
         for row in l402_rows:
             rail = row["payment_rail"]
-            cnt = int(row["cnt"])
-            vol = int(row["vol"])
-            sats = int(row["sats"])
+            vol = int(row["amount_micro"])
+            sats = int(row["amount_sats"])
             if rail in calls_by_payment_rail:
-                calls_by_payment_rail[rail] += cnt
+                calls_by_payment_rail[rail] += 1
             if rail == "l402-mainnet":
-                ext_calls += cnt
-                ext_vol += vol
-                ext_sats += sats
+                if bool(row["is_benchmark"]) or row["payment_hash"] in self.benchmark_payment_hashes:
+                    bench_calls += 1
+                    bench_vol += vol
+                    bench_sats += sats
+                else:
+                    ext_calls += 1
+                    ext_vol += vol
+                    ext_sats += sats
             else:
-                bench_calls += cnt
+                bench_calls += 1
                 bench_vol += vol
 
         return {

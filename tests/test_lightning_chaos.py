@@ -175,8 +175,6 @@ class UnconfirmedCancellation(AssertionError):
     pass
 
 
-@pytest.mark.xfail(strict=True, raises=UnconfirmedCancellation,
-                   reason="manual_review_only: a failed hold cancellation is reported as confirmed")
 def test_cancel_rpc_failure_does_not_claim_success():
     with lightning(hold=True, broken=True) as (server, backend, execute):
         payment_hash, macaroon, _ = challenge(server)

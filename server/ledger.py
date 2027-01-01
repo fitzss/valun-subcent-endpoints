@@ -1060,7 +1060,7 @@ class ClearingLedger:
         try:
             backend.cancel_invoice(payment_hash_hex)
         except Exception:
-            pass
+            return False
         with self._transaction() as db:
             cur = db.execute(
                 """UPDATE l402_payments

@@ -131,7 +131,7 @@ def render_clearing_strip_html(stats, latest_receipt=None, tools=None):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Valun · Dichroic Clearing Strip</title><style>{_STYLE}</style></head>
 <body><main><header><div><small><b>VALUN</b> / TESTNET</small><h1>Dichroic Clearing Strip</h1>
-<nav><b>$0.00 CUSTODY</b><span>0 API KEYS</span><span>valun-core==1.2.1</span>
+<nav><b>$0.00 CUSTODY</b><span>0 API KEYS</span><span>valun-core==1.2.2</span>
 <span>MCP {_e(MCP_PROTOCOL_VERSION)}</span></nav></div>
 <svg viewBox="0 0 184 184" role="img" aria-label="Equilibrium">{_halo()}</svg></header>
 <section class="slab"><div class="row"><h2>Live Public Counter Strip</h2>

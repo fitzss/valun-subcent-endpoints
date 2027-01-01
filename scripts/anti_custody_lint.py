@@ -63,7 +63,7 @@ def packages(path, text):
 
 def scan(path, text):
     if path == ROOT / "pyproject.toml":
-        if tomllib.loads(text).get("project", {}).get("dependencies") != ["valun-core==1.2.1"]:
+        if tomllib.loads(text).get("project", {}).get("dependencies") != ["valun-core==1.2.2"]:
             yield "invalid Python runtime dependencies"
     if path == ROOT / "package.json":
         data = json.loads(text)

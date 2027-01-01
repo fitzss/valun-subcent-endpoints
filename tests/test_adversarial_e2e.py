@@ -372,12 +372,12 @@ def test_starter_http_reverse_and_retry(starter, monkeypatch):
 
 def test_deployment_contracts():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
-    assert project["project"]["dependencies"] == ["valun-core==1.2.1"]
+    assert project["project"]["dependencies"] == ["valun-core==1.2.2"]
     package = json.loads((ROOT / "package.json").read_text("utf-8"))
     assert not package["dependencies"]
     docker = (ROOT / "Dockerfile").read_text("utf-8")
     assert re.findall(r"^USER\s+(\S+)", docker, re.M)[-1] == "valun"
-    assert "valun-core==1.2.1" in docker and "EXPOSE 8080" in docker
+    assert "valun-core==1.2.2" in docker and "EXPOSE 8080" in docker
     assert re.search(r"^HEALTHCHECK .*:8080/healthz", docker, re.M)
     cmd = json.loads(re.findall(r"^CMD (.*)", docker, re.M)[-1])
     assert cmd[:4] == ["python", "-B", "-m", "server.app"]

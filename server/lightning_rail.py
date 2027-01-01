@@ -84,6 +84,9 @@ class InvoiceStatus:
     state: str  # OPEN | ACCEPTED | SETTLED | CANCELLED
     settled_sats: int = 0
     coverage_msat: int = 0
+    min_htlc_expiry_height: int | None = None
+    accepted_htlc_count: int = 0
+    block_height: int | None = None
 
 
 class LightningBackend(Protocol):
@@ -349,6 +352,24 @@ def _normalize_lnd_state(raw_state: Any, *, default: str) -> str:
     raise LightningError(f"unknown LND invoice state: {raw_state!r}")
 
 
+def _parse_lnd_int(raw: Any, *, name: str, allow_zero: bool = True) -> int:
+    """Strictly parse a non-negative integer field from LND REST JSON (rejects bool/float/negative)."""
+    if isinstance(raw, bool) or isinstance(raw, float) or raw is None:
+        raise LightningCapabilityError(f"malformed {name} in LND response")
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not re.fullmatch(r"[0-9]+", text):
+            raise LightningCapabilityError(f"malformed {name} in LND response")
+        val = int(text)
+    elif isinstance(raw, int):
+        val = raw
+    else:
+        raise LightningCapabilityError(f"malformed {name} in LND response")
+    if val < 0 or (not allow_zero and val == 0):
+        raise LightningCapabilityError(f"out-of-range {name} in LND response")
+    return val
+
+
 class ValunLndRestAdapter(LndRestAdapter):
     """Real LND v0.15+ REST adapter wrapping valun_core.lightning.LndRestAdapter.
 
@@ -450,6 +471,16 @@ class ValunLndRestAdapter(LndRestAdapter):
                 "refusing hold invoices"
             )
         return caps
+
+    def get_current_block_height(self) -> int | None:
+        """Fetch live Bitcoin chain tip height from `/v1/getinfo`; returns None if unsynced or invalid."""
+        info = self.get_info()
+        if not bool(info.get("synced_to_chain", False)):
+            return None
+        try:
+            return _parse_lnd_int(info.get("block_height"), name="block_height", allow_zero=False)
+        except LightningCapabilityError:
+            return None
 
     def add_hold_invoice(
         self,
@@ -563,17 +594,27 @@ class ValunLndRestAdapter(LndRestAdapter):
                 if not isinstance(h, dict):
                     raise LightningCapabilityError("malformed HTLC entry in LND lookup response")
                 h_state = _normalize_lnd_state(h.get("state"), default="ACCEPTED")
-                try:
-                    amt_msat = int(h["amt_msat"])
-                    htlc_index = int(h.get("htlc_index", idx))
-                    accept_height = int(h.get("accept_height", 0))
-                    expiry_raw = h.get("expiry_height")
-                    expiry_height = int(expiry_raw) if expiry_raw is not None else 0
-                except (KeyError, ValueError, TypeError) as exc:
-                    raise LightningCapabilityError("malformed HTLC numeric field in LND lookup response") from exc
-                if h_state == "ACCEPTED" and expiry_height <= 0:
-                    raise LightningCapabilityError(
-                        "ACCEPTED HTLC entry missing positive `expiry_height`; failing closed"
+                if "amt_msat" not in h:
+                    raise LightningCapabilityError("malformed HTLC numeric field in LND lookup response")
+                amt_msat = _parse_lnd_int(h["amt_msat"], name="htlc.amt_msat", allow_zero=False)
+                htlc_index = _parse_lnd_int(h.get("htlc_index", idx), name="htlc.htlc_index", allow_zero=True)
+                accept_height = _parse_lnd_int(
+                    h.get("accept_height", 0), name="htlc.accept_height", allow_zero=True
+                )
+                expiry_raw = h.get("expiry_height")
+                if h_state == "ACCEPTED":
+                    if expiry_raw is None:
+                        raise LightningCapabilityError(
+                            "ACCEPTED HTLC entry missing positive `expiry_height`; failing closed"
+                        )
+                    expiry_height = _parse_lnd_int(
+                        expiry_raw, name="htlc.expiry_height", allow_zero=False
+                    )
+                else:
+                    expiry_height = (
+                        _parse_lnd_int(expiry_raw, name="htlc.expiry_height", allow_zero=True)
+                        if expiry_raw is not None
+                        else 0
                     )
                 parsed_htlcs.append(
                     AcceptedHtlc(
@@ -731,6 +772,8 @@ class LndLightningBackend:
                 snap: HoldInvoiceSnapshot = self.adapter.lookup_hold_invoice(ph, expected_msat=expected_msat)
                 settled = snap.expected_msat // 1000 if snap.state == "SETTLED" else 0
                 acc = snap.accepted_htlcs
+                accepted_htlc_count = len(acc)
+                min_htlc_expiry_height = min(h.expiry_height for h in acc) if acc else None
                 target_msat = snap.expected_msat if expected_msat is None else expected_msat
                 # Enforce single-HTLC accounting: real LND sets optional basic_mpp (bit 17)
                 # on hold invoices, so multi-HTLC (MPP) splits must yield strictly zero coverage.
@@ -738,17 +781,25 @@ class LndLightningBackend:
                     snap.coverage_msat
                     if (
                         snap.state == "ACCEPTED"
-                        and len(acc) == 1
+                        and accepted_htlc_count == 1
                         and acc[0].amt_msat == target_msat
                         and snap.coverage_msat == target_msat
                     )
                     else 0
+                )
+                block_height = (
+                    self.adapter.get_current_block_height()
+                    if (snap.state == "ACCEPTED" or accepted_htlc_count > 0)
+                    else None
                 )
                 return InvoiceStatus(
                     payment_hash_hex=payment_hash_hex,
                     state=snap.state,
                     settled_sats=settled,
                     coverage_msat=coverage_msat,
+                    min_htlc_expiry_height=min_htlc_expiry_height,
+                    accepted_htlc_count=accepted_htlc_count,
+                    block_height=block_height,
                 )
             resp = self.adapter._request("GET", f"/v1/invoice/{payment_hash_hex}")
         except (LndRpcError, LightningCapabilityError, LightningError, urllib.error.URLError, OSError) as exc:
@@ -968,12 +1019,31 @@ class MockLightningBackend:
 
     provider_name = "mock"
 
-    def __init__(self, *, hold_invoice: bool = False, seed: bytes = b"valun-l402-mock") -> None:
+    def __init__(
+        self,
+        *,
+        hold_invoice: bool = False,
+        seed: bytes = b"valun-l402-mock",
+        block_height: int | None = 870_000,
+        default_cltv_delta: int = 144,
+    ) -> None:
         self.hold_invoice = bool(hold_invoice)
         self._seed = bytes(seed)
         self._counter = 0
         self._lock = threading.Lock()
         self._invoices: dict[str, dict[str, Any]] = {}
+        self._block_height: int | None = block_height
+        self._default_cltv_delta = require_int(default_cltv_delta, name="default_cltv_delta")
+
+    @property
+    def block_height(self) -> int | None:
+        with self._lock:
+            return self._block_height
+
+    @block_height.setter
+    def block_height(self, value: int | None) -> None:
+        with self._lock:
+            self._block_height = value
 
     def create_invoice(
         self,
@@ -1027,7 +1097,13 @@ class MockLightningBackend:
             preimage_hex=preimage.hex() if self.hold_invoice else None,
         )
 
-    def simulate_pay(self, payment_hash_hex: str) -> str:
+    def simulate_pay(
+        self,
+        payment_hash_hex: str,
+        *,
+        expiry_height: int | None = None,
+        accepted_htlc_count: int = 1,
+    ) -> str:
         """Test helper: pay a mock invoice (returns preimage for standard, locks ACCEPTED for hold)."""
         with self._lock:
             rec = self._invoices.get(payment_hash_hex)
@@ -1037,13 +1113,25 @@ class MockLightningBackend:
                 if rec["state"] != "OPEN":
                     raise SubcentError("E_L402_INVALID", f"Cannot lock hold invoice in state {rec['state']}")
                 rec["state"] = "ACCEPTED"
+                rec["accepted_htlc_count"] = accepted_htlc_count
+                rec["min_htlc_expiry_height"] = (
+                    (self._block_height + self._default_cltv_delta)
+                    if (expiry_height is None and self._block_height is not None)
+                    else expiry_height
+                )
                 return "hold"
             if rec["state"] == "CANCELLED":
                 raise SubcentError("E_L402_CANCELLED", "Mock invoice already cancelled")
             rec["state"] = "SETTLED"
             return rec["preimage_hex"]
 
-    def accept_hold_htlc(self, payment_hash_hex: str) -> None:
+    def accept_hold_htlc(
+        self,
+        payment_hash_hex: str,
+        *,
+        expiry_height: int | None = None,
+        accepted_htlc_count: int = 1,
+    ) -> None:
         with self._lock:
             rec = self._invoices.get(payment_hash_hex)
             if rec is None or not rec["is_hold"]:
@@ -1051,6 +1139,12 @@ class MockLightningBackend:
             if rec["state"] != "OPEN":
                 raise SubcentError("E_L402_INVALID", f"Mock hold invoice already {rec['state']}")
             rec["state"] = "ACCEPTED"
+            rec["accepted_htlc_count"] = accepted_htlc_count
+            rec["min_htlc_expiry_height"] = (
+                (self._block_height + self._default_cltv_delta)
+                if (expiry_height is None and self._block_height is not None)
+                else expiry_height
+            )
 
     def get_invoice_state(self, payment_hash_hex: str) -> str:
         with self._lock:
@@ -1066,13 +1160,25 @@ class MockLightningBackend:
                 raise SubcentError("E_L402_INVALID", "Unknown mock invoice")
             state = rec["state"]
             expected = rec["amount_msat"] if expected_msat is None else expected_msat
-            cov = expected if state == "ACCEPTED" and rec["amount_msat"] == expected else 0
+            if state == "ACCEPTED":
+                acc_count = rec.get("accepted_htlc_count", 1)
+                min_expiry = rec.get("min_htlc_expiry_height")
+                cov = expected if (rec["amount_msat"] == expected and acc_count == 1) else 0
+                height = self._block_height
+            else:
+                acc_count = 0
+                min_expiry = None
+                cov = 0
+                height = None
             settled = rec["amount_sats"] if state == "SETTLED" else 0
             return InvoiceStatus(
                 payment_hash_hex=payment_hash_hex,
                 state=state,
                 settled_sats=settled,
                 coverage_msat=cov,
+                min_htlc_expiry_height=min_expiry,
+                accepted_htlc_count=acc_count,
+                block_height=height,
             )
 
     def settle_invoice(self, preimage_hex: str, *, expected_payment_hash_hex: str) -> None:

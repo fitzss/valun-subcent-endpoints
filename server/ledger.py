@@ -15,7 +15,10 @@ from types import MappingProxyType
 from typing import Any
 
 from . import DEFAULT_SEQ_MAX, DEFAULT_TAB_CAP_MICRO, ENDPOINT_PRICES
-from ._valun_loader import KeyPair, blake2b256, schnorr_sign, schnorr_verify_ct
+from ._valun_loader import (
+    DEFAULT_DELTA_NODE, DEFAULT_DELTA_SAFETY, KeyPair, LightningError,
+    blake2b256, compute_force_settle_height, parse_bolt11, schnorr_sign, schnorr_verify_ct,
+)
 from .errors import SubcentError
 from .jcs_strict import (
     MAX_INT, compute_action_ref, compute_schema_sha256, enforce_schema_latch,
@@ -38,6 +41,15 @@ DEFAULT_MAX_L402_LOCKS = 4096
 DEFAULT_MAX_TAB_LOCKS = 4096
 DEFAULT_L402_PRUNE_INTERVAL_SEC = 60
 DEFAULT_L402_PENDING_TTL_SEC = 600
+DEFAULT_HOLD_DELTA_NODE = DEFAULT_DELTA_NODE
+DEFAULT_HOLD_DELTA_SAFETY = DEFAULT_DELTA_SAFETY
+DEFAULT_TOOL_TIMEOUT_SEC = 10
+DEFAULT_HOLD_SAFETY_MARGIN_SEC = 30
+ENDPOINT_TOOL_TIMEOUT_SEC = MappingProxyType({
+    "/v1/extract": 8,
+    "/v1/verify-domain": 10,
+    "/v1/audit-diff": 5,
+})
 _REQUIRED = {
     "schema", "tab_id", "seq", "seq_max", "endpoint", "tool_name", "amount_micro",
     "unit", "rail", "network", "expected_schema_sha256", "issued_at", "signature_hex",
@@ -802,6 +814,23 @@ class ClearingLedger:
                 return True
         return False
 
+    def _cancel_hold_unsafe(
+        self, payment_hash_hex: str, backend: LightningBackend, *, now: int
+    ) -> bool:
+        """Cancel a held HTLC that fails CLTV H_force or remaining-time safety before execution."""
+        backend.cancel_invoice(payment_hash_hex)
+        with self._transaction() as db:
+            cur = db.execute(
+                """UPDATE l402_payments
+                   SET status='CANCELLED', hold_preimage_hex=NULL, settled_at=?
+                   WHERE payment_hash=? AND status='PENDING'""",
+                (now, payment_hash_hex),
+            )
+            if cur.rowcount == 1:
+                _bump(db, "hold_invoices_cancelled_on_fault")
+                return True
+        return False
+
     def execute_l402_call(
         self,
         *,
@@ -816,6 +845,10 @@ class ClearingLedger:
         schema: Mapping[str, Any],
         now_sec: int | None = None,
         is_benchmark: bool = False,
+        tool_timeout_sec: int | None = None,
+        safety_margin_sec: int = DEFAULT_HOLD_SAFETY_MARGIN_SEC,
+        delta_node: int = DEFAULT_HOLD_DELTA_NODE,
+        delta_safety: int = DEFAULT_HOLD_DELTA_SAFETY,
     ) -> dict:
         if (
             type(endpoint) is not str
@@ -825,6 +858,16 @@ class ClearingLedger:
             or not isinstance(schema, Mapping)
         ):
             raise SubcentError("E_INVALID_INPUT", "Invalid L402 call parameters")
+        effective_tool_timeout_sec = (
+            ENDPOINT_TOOL_TIMEOUT_SEC.get(endpoint, DEFAULT_TOOL_TIMEOUT_SEC)
+            if tool_timeout_sec is None
+            else require_int(tool_timeout_sec, name="tool_timeout_sec", allow_zero=True)
+        )
+        effective_safety_margin_sec = require_int(
+            safety_margin_sec, name="safety_margin_sec", allow_zero=True
+        )
+        effective_delta_node = require_int(delta_node, name="delta_node", allow_zero=True)
+        effective_delta_safety = require_int(delta_safety, name="delta_safety", allow_zero=True)
         payment_hash_hex = macaroon_payload["payment_hash"]
         amount_micro = self.endpoint_prices[endpoint]
         amount_sats = macaroon_payload["amount_sats"]
@@ -882,25 +925,45 @@ class ClearingLedger:
                         raise SubcentError("E_L402_INVALID", "L402 invoice record mismatch")
                     bolt11 = row["bolt11"]
                     hold_preimage_hex = row["hold_preimage_hex"]
+                    row_expires_at = row["expires_at"]
             if rejected is not None:
                 raise rejected
 
-            validate_l402_bolt11(
-                bolt11,
-                expected_amount_sats=amount_sats,
-                expected_payment_hash_hex=payment_hash_hex,
-                provider_name=backend.provider_name,
-                hold_invoice=bool(is_hold or backend.hold_invoice),
-                now_sec=now,
-                min_remaining_sec=0,
-                expected_payment_rail=payment_rail,
-            )
+            bolt11_expired_exc: SubcentError | None = None
+            parsed_bolt11 = None
+            try:
+                parsed_bolt11, _ = validate_l402_bolt11(
+                    bolt11,
+                    expected_amount_sats=amount_sats,
+                    expected_payment_hash_hex=payment_hash_hex,
+                    provider_name=backend.provider_name,
+                    hold_invoice=bool(is_hold or backend.hold_invoice),
+                    now_sec=now,
+                    min_remaining_sec=0,
+                    expected_payment_rail=payment_rail,
+                )
+            except SubcentError as exc:
+                if is_hold and exc.code == "E_L402_INVALID" and "expired" in exc.message.lower():
+                    bolt11_expired_exc = exc
+                else:
+                    raise
 
             hold_needs_settle = False
             if is_hold:
+                min_hold_remaining_sec = effective_tool_timeout_sec + effective_safety_margin_sec
+                expiry_candidates: list[int] = [
+                    parsed_bolt11.expires_at
+                    if parsed_bolt11 is not None
+                    else parse_bolt11(bolt11, allow_zero_amount=False).expires_at
+                ]
+                mac_exp = macaroon_payload.get("expires_at")
+                if type(mac_exp) is int:
+                    expiry_candidates.append(mac_exp)
+                if type(row_expires_at) is int:
+                    expiry_candidates.append(row_expires_at)
+                remaining_sec = min(expiry_candidates) - now
+
                 status = backend.lookup_invoice(payment_hash_hex, expected_msat=amount_sats * 1000)
-                if status.state == "OPEN":
-                    raise SubcentError("E_PAYMENT_REQUIRED", "Lightning hold invoice HTLC not yet accepted")
                 if status.state == "CANCELLED":
                     with self._transaction() as db:
                         db.execute(
@@ -909,11 +972,111 @@ class ClearingLedger:
                             (now, payment_hash_hex),
                         )
                     raise SubcentError("E_L402_CANCELLED", "Lightning hold invoice was cancelled")
+                if bolt11_expired_exc is not None:
+                    if status.state == "ACCEPTED":
+                        cancelled = self._cancel_hold_unsafe(payment_hash_hex, backend, now=now)
+                        err = SubcentError(
+                            "E_L402_CANCELLED",
+                            "Hold invoice cancelled: invoice expired before safe tool execution",
+                            details={
+                                "reason": "remaining_time_below_safety_margin",
+                                "remaining_sec": remaining_sec,
+                                "min_required_sec": min_hold_remaining_sec,
+                                "tool_timeout_sec": effective_tool_timeout_sec,
+                                "safety_margin_sec": effective_safety_margin_sec,
+                            },
+                        )
+                        if cancelled:
+                            err.hold_cancelled = True
+                        raise err
+                    raise bolt11_expired_exc
+                if status.state == "OPEN":
+                    if remaining_sec < min_hold_remaining_sec:
+                        raise SubcentError(
+                            "E_L402_INVALID",
+                            f"Hold invoice remaining expiry ({remaining_sec}s) below {min_hold_remaining_sec}s safety margin",
+                            details={
+                                "reason": "remaining_time_below_safety_margin",
+                                "remaining_sec": remaining_sec,
+                                "min_required_sec": min_hold_remaining_sec,
+                                "tool_timeout_sec": effective_tool_timeout_sec,
+                                "safety_margin_sec": effective_safety_margin_sec,
+                            },
+                        )
+                    raise SubcentError("E_PAYMENT_REQUIRED", "Lightning hold invoice HTLC not yet accepted")
                 if status.state == "ACCEPTED":
                     if status.coverage_msat != amount_sats * 1000:
                         raise SubcentError("E_PAYMENT_REQUIRED", "Hold invoice HTLC coverage incomplete")
                     if not (hold_preimage_hex and verify_l402_preimage_hex(hold_preimage_hex, payment_hash_hex)):
                         raise SubcentError("E_L402_INVALID", "Server hold preimage missing or invalid")
+
+                    # F-HIGH-04: Enforce CLTV H_force boundary AND remaining-time safety margin
+                    # before executing on a held HTLC; cancel the hold invoice cleanly if unsafe.
+                    unsafe_msg: str | None = None
+                    unsafe_details: dict[str, Any] | None = None
+                    if (
+                        type(status.accepted_htlc_count) is not int
+                        or status.accepted_htlc_count != 1
+                        or type(status.min_htlc_expiry_height) is not int
+                        or status.min_htlc_expiry_height <= 0
+                        or type(status.block_height) is not int
+                        or status.block_height <= 0
+                    ):
+                        unsafe_msg = "Hold invoice cancelled: missing or invalid HTLC CLTV safety metadata"
+                        unsafe_details = {
+                            "reason": "cltv_metadata_unavailable",
+                            "accepted_htlc_count": status.accepted_htlc_count,
+                            "min_htlc_expiry_height": status.min_htlc_expiry_height,
+                            "block_height": status.block_height,
+                        }
+                    else:
+                        try:
+                            h_force = compute_force_settle_height(
+                                [status.min_htlc_expiry_height],
+                                delta_node=effective_delta_node,
+                                delta_safety=effective_delta_safety,
+                            )
+                        except LightningError:
+                            unsafe_msg = "Hold invoice cancelled: invalid HTLC CLTV expiry height"
+                            unsafe_details = {
+                                "reason": "cltv_metadata_unavailable",
+                                "accepted_htlc_count": status.accepted_htlc_count,
+                                "min_htlc_expiry_height": status.min_htlc_expiry_height,
+                                "block_height": status.block_height,
+                            }
+                        else:
+                            if status.block_height >= h_force:
+                                unsafe_msg = (
+                                    "Hold invoice cancelled: HTLC CLTV margin at or past H_force safety boundary"
+                                )
+                                unsafe_details = {
+                                    "reason": "cltv_h_force_unsafe",
+                                    "block_height": status.block_height,
+                                    "min_htlc_expiry_height": status.min_htlc_expiry_height,
+                                    "force_settle_height": h_force,
+                                    "delta_node": effective_delta_node,
+                                    "delta_safety": effective_delta_safety,
+                                }
+
+                    if unsafe_msg is None and remaining_sec < min_hold_remaining_sec:
+                        unsafe_msg = (
+                            "Hold invoice cancelled: remaining expiry below tool timeout plus safety margin"
+                        )
+                        unsafe_details = {
+                            "reason": "remaining_time_below_safety_margin",
+                            "remaining_sec": remaining_sec,
+                            "min_required_sec": min_hold_remaining_sec,
+                            "tool_timeout_sec": effective_tool_timeout_sec,
+                            "safety_margin_sec": effective_safety_margin_sec,
+                        }
+
+                    if unsafe_msg is not None:
+                        cancelled = self._cancel_hold_unsafe(payment_hash_hex, backend, now=now)
+                        err = SubcentError("E_L402_CANCELLED", unsafe_msg, details=unsafe_details)
+                        if cancelled:
+                            err.hold_cancelled = True
+                        raise err
+
                     hold_needs_settle = True
                 elif status.state == "SETTLED":
                     if not verify_l402_preimage_hex(preimage_hex, payment_hash_hex):

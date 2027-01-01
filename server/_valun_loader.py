@@ -32,6 +32,8 @@ from valun_core.erc8004_accountability import (
     encode_proof_fragment,
 )
 from valun_core.lightning import (
+    DEFAULT_DELTA_NODE,
+    DEFAULT_DELTA_SAFETY,
     AcceptedHtlc,
     Bolt11Error,
     Bolt11Invoice,
@@ -43,6 +45,7 @@ from valun_core.lightning import (
     LndNodeCapabilities,
     LndRestAdapter,
     LndRpcError,
+    compute_force_settle_height,
     encode_test_bolt11,
     parse_bolt11,
     validate_valun_bolt11,

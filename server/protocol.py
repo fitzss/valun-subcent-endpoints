@@ -8,6 +8,19 @@ from .errors import SubcentError
 from .jcs_strict import MAX_INT, is_digest, strict_jcs_bytes, strict_json_loads
 
 MCP_PROTOCOL_VERSION = "2026-07-28"
+SUPPORTED_MCP_PROTOCOL_VERSIONS = (
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+
+
+def negotiate_mcp_protocol_version(requested: str | None) -> str:
+    if type(requested) is str and requested in SUPPORTED_MCP_PROTOCOL_VERSIONS:
+        return requested
+    return MCP_PROTOCOL_VERSION
 _PAYMENT_HEADERS = {
     "payment-signature", "authorization", "x-mpp-session-id",
     "x-valun-voucher", "x-valun-tab-id", "x-valun-seq",

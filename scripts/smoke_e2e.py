@@ -92,7 +92,7 @@ def run(server, ledger):
                            client.build_mpp_headers(v, cumulative_micro=total) if rail == "mpp" else
                            client.build_tab_headers(v))
                 request(spec.path, data, headers)
-        assert request("/v1/tabs/settle", {"tab_id": client.tab_id})["net_settlement_micro"] == total
+        assert request("/v1/tabs/settle", client.sign_settle())["net_settlement_micro"] == total
 
     client, spec = TabClient(), TOOLS_BY_NAME["audit_diff"]
     for seq in range(32, 0, -1):
@@ -107,7 +107,7 @@ def run(server, ledger):
     blocked = request(extract.path, {"url": "https://127.0.0.1/"},
                       client.build_tab_headers(voucher(client, extract, 33)), 403)
     assert blocked["error_code"] == "E_SSRF_BLOCKED"
-    settlement = request("/v1/tabs/settle", {"tab_id": client.tab_id})
+    settlement = request("/v1/tabs/settle", client.sign_settle())
     assert settlement["batch_compression"] == "32 -> 1" and settlement["net_settlement_micro"] == 256000
     verify(request("/receipt/latest")["verify_url"])
     stats = request("/stats")

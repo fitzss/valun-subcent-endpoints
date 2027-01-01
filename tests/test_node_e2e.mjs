@@ -144,7 +144,7 @@ test('live Node HTTP, x402, MPP, L1 tab, MCP, settlement and public counters',as
     assert.equal(proof.payload.protocol,rail)
     assert(response.headers.has(rail === 'x402' ? 'payment-response' : rail === 'mpp' ? 'payment-receipt' : 'x-valun-receipt'))
     assert.equal((await post(path,body,headers)).status,409)
-    verify(paid,await (await post('/v1/tabs/settle',{tab_id:c.tabId})).json())
+    verify(paid,await (await post('/v1/tabs/settle',c.signSettle())).json())
   }
   assert.equal((await (await fetch(base+'/stats')).json()).gross_volume_micro,8000)
   assert.equal((await (await fetch(base+'/receipt/latest')).json()).kind,'settlement')
@@ -347,7 +347,7 @@ function verifyCall({h,data},pub,fields,args,protocol) {
 }
 
 async function settleBurst(server,client,lines,price) {
-  const {data,h} = await server.send('/v1/tabs/settle',{tab_id:client.tabId})
+  const {data,h} = await server.send('/v1/tabs/settle',client.signSettle())
   const proof = proofFrom(h,server.pub)
   assert.equal(proof.proof_fragment,data.proof_fragment)
   const hashes = [...lines].sort(([a],[b])=>a-b).map(([,f])=>sha256(f))

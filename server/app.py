@@ -1,10 +1,15 @@
 """HTTP 402 and stateless MCP front ends to the same sub-cent ledger."""
 
 import argparse
+import hmac
+import math
 import os
 import re
 import secrets
+import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -13,17 +18,24 @@ from . import DEFAULT_TAB_CAP_MICRO, SERVER_VERSION
 from .clearing_strip import render_clearing_strip_html
 from .errors import SubcentError
 from .jcs_strict import compute_schema_sha256, require_int, strict_jcs_bytes, strict_json_loads
-from .ledger import ClearingLedger
+from .ledger import ClearingLedger, verify_tab_settle
 from .lightning_rail import (
     DEFAULT_L402_EXPIRY_SEC, L402MacaroonCodec, LightningBackend,
     lightning_backend_from_env, parse_btc_usd_price, price_micro_to_sats,
 )
 from .protocol import (
-    MCP_PROTOCOL_VERSION, build_l402_challenge_headers, build_l402_response_headers,
+    MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS,
+    build_l402_challenge_headers, build_l402_response_headers,
     build_mpp_challenge_headers, build_payment_response_headers,
-    build_x402_challenge_header, parse_inbound_payment,
+    build_x402_challenge_header, negotiate_mcp_protocol_version, parse_inbound_payment,
 )
 from .tools import TOOLS_BY_NAME, TOOLS_BY_PATH
+
+DEFAULT_L402_RATE_LIMIT = 30
+DEFAULT_L402_RATE_WINDOW_SEC = 60
+DEFAULT_MAX_RATE_LIMIT_IPS = 4096
+DEFAULT_MAX_WORKERS = 64
+DEFAULT_MAX_PENDING = 128
 
 _NETWORK = "valun:subcent-testnet"
 _LIMIT = 262_144
@@ -57,6 +69,40 @@ class _McpError(SubcentError):
         super().__init__("E_MCP_ERROR", message)
 
 
+class _IpRateLimiter:
+    """Bounded per-IP sliding-window rate limiter for unauthenticated invoice creation."""
+
+    def __init__(self, max_requests: int, window_sec: int, *, max_ips: int = DEFAULT_MAX_RATE_LIMIT_IPS):
+        self.max_requests = require_int(max_requests, name="l402_rate_limit")
+        self.window_sec = require_int(window_sec, name="l402_rate_window_sec")
+        self.max_ips = require_int(max_ips, name="max_ips")
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def allow(self, ip: str, now: float | None = None) -> tuple[bool, int]:
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - self.window_sec
+        with self._lock:
+            bucket = self._buckets.get(ip)
+            if bucket is None:
+                if len(self._buckets) >= self.max_ips:
+                    stale = [k for k, q in self._buckets.items() if not q or q[-1] <= cutoff]
+                    for k in stale:
+                        del self._buckets[k]
+                    if len(self._buckets) >= self.max_ips:
+                        oldest = min(self._buckets, key=lambda k: self._buckets[k][-1])
+                        del self._buckets[oldest]
+                bucket = deque()
+                self._buckets[ip] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, math.ceil(bucket[0] + self.window_sec - ts))
+                return False, retry_after
+            bucket.append(ts)
+            return True, 0
+
+
 def _mcp(body, tools):
     if type(body) is not dict or body.get("jsonrpc") != "2.0":
         raise SubcentError("E_MCP_ERROR", "Invalid JSON-RPC request")
@@ -66,16 +112,31 @@ def _mcp(body, tools):
     params = body.get("params", {})
     if type(params) is not dict or type(params.get("_meta", {})) is not dict:
         raise _McpError("Invalid MCP parameters", -32602)
-    if body["method"] == "tools/list":
+    method = body["method"]
+    if method == "initialize":
+        if params.keys() - {"protocolVersion", "capabilities", "clientInfo", "_meta"}:
+            raise _McpError("Invalid initialize parameters", -32602)
+        if "protocolVersion" in params and (type(params["protocolVersion"]) is not str or not params["protocolVersion"]):
+            raise _McpError("Invalid protocolVersion", -32602)
+        if "capabilities" in params and type(params["capabilities"]) is not dict:
+            raise _McpError("Invalid capabilities", -32602)
+        if "clientInfo" in params and type(params["clientInfo"]) is not dict:
+            raise _McpError("Invalid clientInfo", -32602)
+        return "initialize", params
+    if method == "ping":
+        if params.keys() - {"_meta"}:
+            raise _McpError("Invalid ping parameters", -32602)
+        return "ping", {}
+    if method == "tools/list":
         if params.keys() - {"_meta"}:
             raise _McpError("Invalid tools/list parameters", -32602)
-        return None, None
-    if body["method"] != "tools/call":
+        return "tools/list", None
+    if method != "tools/call":
         raise _McpError("Unknown method", -32601)
     if (params.keys() - {"name", "arguments", "_meta"} or type(params.get("name")) is not str
             or params["name"] not in tools or type(params.get("arguments", {})) is not dict):
         raise _McpError("Invalid tool name or arguments", -32602)
-    return tools[params["name"]], params.get("arguments", {})
+    return "tools/call", (tools[params["name"]], params.get("arguments", {}))
 
 
 def _check_spec(spec):
@@ -89,7 +150,10 @@ class SubcentServerApp:
                  resolver=None, connect_fn=None, dns_transport=None, tls_probe_fn=None,
                  strip_renderer=None, custom_spec=None, tab_cap_micro=DEFAULT_TAB_CAP_MICRO,
                  ln_backend: LightningBackend | None = None, btc_usd_price: int | None = None,
-                 skill_path: str | Path | None = None):
+                 skill_path: str | Path | None = None,
+                 l402_rate_limit: int | None = None,
+                 l402_rate_window_sec: int | None = None,
+                 benchmark_auth: str | None = None):
         if type(network) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", network):
             raise _invalid()
         lower = network.lower()
@@ -110,6 +174,17 @@ class SubcentServerApp:
         self.btc_usd_price = parse_btc_usd_price(btc_usd_price)
         self.macaroons = L402MacaroonCodec(ledger.server_kp.secret_bytes)
         self.skill_path = Path(skill_path) if skill_path is not None else _DEFAULT_SKILL_PATH
+        rate_limit = (
+            int(os.getenv("VALUN_L402_RATE_LIMIT", str(DEFAULT_L402_RATE_LIMIT)))
+            if l402_rate_limit is None else l402_rate_limit
+        )
+        rate_window = (
+            int(os.getenv("VALUN_L402_RATE_WINDOW_SEC", str(DEFAULT_L402_RATE_WINDOW_SEC)))
+            if l402_rate_window_sec is None else l402_rate_window_sec
+        )
+        self._l402_limiter = _IpRateLimiter(rate_limit, rate_window)
+        raw_bench_auth = os.getenv("VALUN_BENCHMARK_AUTH", "") if benchmark_auth is None else benchmark_auth
+        self._benchmark_auth = raw_bench_auth if raw_bench_auth else None
         self.tools = TOOLS_BY_NAME
         self.routes = _ROUTES
         self.custom = custom_spec is not None
@@ -166,9 +241,15 @@ class SubcentServerApp:
                                        for spec in self.tools.values()]}, {}
         raise SubcentError("E_NOT_FOUND", "Unknown resource")
 
-    def challenge(self, path, rail, spec, ident):
+    def _is_benchmark_request(self, headers) -> bool:
+        if not self._benchmark_auth:
+            return False
+        provided = headers.get("X-Valun-Benchmark-Auth", "")
+        return bool(provided) and hmac.compare_digest(provided, self._benchmark_auth)
+
+    def challenge(self, path, rail, spec, ident, *, client_ip=None, is_benchmark=False):
         if rail == "l402":
-            return self.challenge_l402(path, spec, ident)
+            return self.challenge_l402(path, spec, ident, client_ip=client_ip, is_benchmark=is_benchmark)
         token = secrets.token_urlsafe(16)
         headers = {"X-Valun-Schema-Sha256": spec.schema_sha256,
                    "X-Valun-Amount-Micro": str(spec.price_micro_usd)}
@@ -185,9 +266,14 @@ class SubcentServerApp:
             "descriptor_sha256": spec.descriptor_sha256, **spec.descriptor["annotations"]})
         return 402, _rpc_error(ident, error) if path == "/mcp" else error.as_dict(), headers
 
-    def challenge_l402(self, path, spec, ident):
+    def challenge_l402(self, path, spec, ident, *, client_ip=None, is_benchmark=False):
         if self.ln_backend is None:
             raise SubcentError("E_LN_UNAVAILABLE", "Lightning L402 provider is not configured")
+        allowed, retry_after = self._l402_limiter.allow(client_ip or "direct")
+        if not allowed:
+            err = SubcentError("E_RATE_LIMITED", "Too many Lightning invoice requests")
+            err.retry_after = retry_after
+            raise err
         now = time.time_ns() // 1_000_000_000
         amount_sats = price_micro_to_sats(spec.price_micro_usd, self.btc_usd_price)
         invoice = self.ln_backend.create_invoice(
@@ -199,7 +285,8 @@ class SubcentServerApp:
         transport = "mcp" if path == "/mcp" else "http"
         self.ledger.register_l402_invoice(
             invoice, endpoint=spec.path, tool_name=spec.name, transport=transport,
-            amount_micro=spec.price_micro_usd, schema_sha256=spec.schema_sha256, now_sec=now,
+            amount_micro=spec.price_micro_usd, schema_sha256=spec.schema_sha256,
+            now_sec=now, is_benchmark=is_benchmark,
         )
         macaroon = self.macaroons.mint(
             payment_hash_hex=invoice.payment_hash_hex, endpoint=spec.path, tool_name=spec.name,
@@ -228,28 +315,53 @@ class SubcentServerApp:
         if type(cap) is not int or cap > self.tab_cap_micro:
             raise SubcentError("E_TAB_CAP_EXCEEDED", "Tab limit exceeded")
 
-    def post(self, path, body, headers):
+    def post(self, path, body, headers, *, client_ip=None):
         mcp = path == "/mcp"
         ident = None
         rail = ""
+        mcp_version = MCP_PROTOCOL_VERSION
+        is_benchmark = self._is_benchmark_request(headers)
         if path == "/v1/tabs/settle":
-            if (type(body) is not dict or body.keys() - {"tab_id", "payer_pubkey_hex"}
-                    or type(body.get("tab_id")) is not str
-                    or ("payer_pubkey_hex" in body and type(body["payer_pubkey_hex"]) is not str)
-                    or parse_inbound_payment(headers) is not None):
+            if type(body) is not dict or parse_inbound_payment(headers) is not None:
                 raise _invalid()
-            result = self.ledger.settle_tab(**body)
+            tab_id, payer_pubkey_hex = verify_tab_settle(body)
+            result = self.ledger.settle_tab(tab_id, payer_pubkey_hex=payer_pubkey_hex)
             return 200, result, {"X-Valun-Proof": result["proof_fragment"],
                                  "X-Valun-Verify-Url": result["verify_url"]}
         if mcp:
-            if headers.get("MCP-Protocol-Version", MCP_PROTOCOL_VERSION) != MCP_PROTOCOL_VERSION:
-                raise SubcentError("E_MCP_ERROR", "Unsupported MCP protocol version")
-            spec, args = _mcp(body, self.tools)
+            action, payload = _mcp(body, self.tools)
             ident = body["id"]
-            if spec is None:
+            req_header_ver = headers.get("MCP-Protocol-Version")
+            if action == "initialize":
+                req_ver = payload.get("protocolVersion") or req_header_ver
+                mcp_version = negotiate_mcp_protocol_version(req_ver)
+                return 200, {
+                    "jsonrpc": "2.0",
+                    "id": ident,
+                    "result": {
+                        "protocolVersion": mcp_version,
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": {
+                            "name": "valun-subcent-endpoints",
+                            "version": SERVER_VERSION,
+                        },
+                    },
+                }, {"MCP-Protocol-Version": mcp_version}
+            if req_header_ver is not None:
+                if req_header_ver not in SUPPORTED_MCP_PROTOCOL_VERSIONS:
+                    raise SubcentError("E_MCP_ERROR", "Unsupported MCP protocol version")
+                mcp_version = req_header_ver
+            if action == "ping":
+                return 200, {"jsonrpc": "2.0", "id": ident, "result": {}}, {
+                    "MCP-Protocol-Version": mcp_version
+                }
+            if action == "tools/list":
                 for tool in self.tools.values():
                     _check_spec(tool)
-                return 200, {"jsonrpc": "2.0", "id": ident, "result": {"tools": self.descriptors}}, {}
+                return 200, {"jsonrpc": "2.0", "id": ident, "result": {"tools": self.descriptors}}, {
+                    "MCP-Protocol-Version": mcp_version
+                }
+            spec, args = payload
         else:
             spec, rail = self.routes[path]
             args = body
@@ -280,7 +392,12 @@ class SubcentServerApp:
             raise _invalid()
         ctx = parse_inbound_payment(headers)
         if ctx is None:
-            return self.challenge(path, rail, spec, ident)
+            status, body_out, hdrs = self.challenge(
+                path, rail, spec, ident, client_ip=client_ip, is_benchmark=is_benchmark
+            )
+            if mcp:
+                hdrs = {**hdrs, "MCP-Protocol-Version": mcp_version}
+            return status, body_out, hdrs
         protocol = ctx["protocol"]
         if rail and rail != protocol:
             raise SubcentError("E_HTTP402_INVALID", "Payment protocol does not match route")
@@ -302,11 +419,12 @@ class SubcentServerApp:
                 macaroon_payload=mac_payload, preimage_hex=ctx["preimage_hex"],
                 backend=self.ln_backend, execute=execute, endpoint=spec.path,
                 tool_name=spec.name, transport="mcp" if mcp else "http",
-                args=args, schema=spec.output_schema,
+                args=args, schema=spec.output_schema, is_benchmark=is_benchmark,
             )
             response_headers = build_l402_response_headers(result, spec.schema_sha256)
             response = result["response"]
             if mcp:
+                response_headers["MCP-Protocol-Version"] = mcp_version
                 response = {"jsonrpc": "2.0", "id": ident, "result": {
                     "structuredContent": response, "isError": False,
                     "content": [{"type": "text", "text": strict_jcs_bytes(response).decode()}],
@@ -327,10 +445,12 @@ class SubcentServerApp:
         result = self.ledger.record_paid_call(
             voucher, endpoint=spec.path, tool_name=spec.name, schema=spec.output_schema,
             args=args, protocol="mcp" if mcp else protocol, amount_micro=spec.price_micro_usd,
-            idempotency_key=key, expected_cumulative_micro=ctx.get("cumulative_micro"), execute=execute)
+            idempotency_key=key, expected_cumulative_micro=ctx.get("cumulative_micro"),
+            execute=execute, is_benchmark=is_benchmark)
         response_headers = build_payment_response_headers(protocol, ctx, result, spec.schema_sha256)
         response = result["response"]
         if mcp:
+            response_headers["MCP-Protocol-Version"] = mcp_version
             response = {"jsonrpc": "2.0", "id": ident, "result": {
                 "structuredContent": response, "isError": False,
                 "content": [{"type": "text", "text": strict_jcs_bytes(response).decode()}],
@@ -361,7 +481,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not any(k.lower() == "content-type" for k in merged):
             self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
         self.send_header("Content-Length", str(len(wire)))
-        if getattr(self, "path", "") == "/mcp":
+        if getattr(self, "path", "") == "/mcp" and not any(k.lower() == "mcp-protocol-version" for k in merged):
             self.send_header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
         for k, v in merged.items():
             self.send_header(k, v)
@@ -403,6 +523,17 @@ class _Handler(BaseHTTPRequestHandler):
             raise _invalid()
         return strict_json_loads(raw)
 
+    def _client_ip(self) -> str:
+        if os.getenv("VALUN_TRUST_PROXY_HEADERS", "").strip().lower() in ("1", "true", "yes"):
+            fly_ip = (self.headers.get("Fly-Client-IP") or "").strip()
+            if fly_ip:
+                return fly_ip
+            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            if xff:
+                return xff
+        addr = getattr(self, "client_address", None)
+        return addr[0] if isinstance(addr, tuple) and addr else "direct"
+
     def _dispatch(self):
         ident = None
         try:
@@ -413,7 +544,8 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _invalid()
             size = self._body_size()
             for name in ("MCP-Protocol-Version", "X-Valun-Schema-Sha256", "Idempotency-Key",
-                         "X-Valun-Idempotency-Key", "X-Payment-Protocol", "X-Valun-Rail"):
+                         "X-Valun-Idempotency-Key", "X-Payment-Protocol", "X-Valun-Rail",
+                         "X-Valun-Benchmark-Auth"):
                 if len(self.headers.get_all(name, [])) > 1:
                     raise _invalid()
             if path == "/stats?format=html" and self.command == "GET":
@@ -430,7 +562,7 @@ class _Handler(BaseHTTPRequestHandler):
                 body = self._read(size)
                 if type(body) is dict and type(body.get("id")) in (int, str):
                     ident = body["id"]
-                response = app.post(path, body, self.headers)
+                response = app.post(path, body, self.headers, client_ip=self._client_ip())
             else:
                 raise SubcentError("E_METHOD_NOT_ALLOWED", "Unsupported method")
         except SubcentError as error:
@@ -439,7 +571,12 @@ class _Handler(BaseHTTPRequestHandler):
                 code = {"E_JSON_FORMAT": -32700, "E_INVALID_INPUT": -32602,
                         "E_MCP_ERROR": -32600}.get(error.code, -32000)
                 data = _rpc_error(ident, error, getattr(error, "rpc_code", code))
-            err_headers = {"X-Valun-Hold-Cancelled": "1"} if getattr(error, "hold_cancelled", False) else {}
+            err_headers = {}
+            if getattr(error, "hold_cancelled", False):
+                err_headers["X-Valun-Hold-Cancelled"] = "1"
+            retry_after = getattr(error, "retry_after", None)
+            if retry_after is not None:
+                err_headers["Retry-After"] = str(retry_after)
             response = error.http_status, data, err_headers
         except (TimeoutError, ConnectionError):
             response = 408, _invalid().as_dict(), {}
@@ -455,13 +592,75 @@ class _Handler(BaseHTTPRequestHandler):
 class _Server(ThreadingHTTPServer):
     daemon_threads = False
 
+    def __init__(self, server_address, handler_cls, *,
+                 max_workers: int = DEFAULT_MAX_WORKERS,
+                 max_pending: int = DEFAULT_MAX_PENDING):
+        self._max_workers = require_int(max_workers, name="max_workers")
+        self._max_pending = require_int(max_pending, name="max_pending", allow_zero=True)
+        self._inflight = threading.BoundedSemaphore(self._max_workers + self._max_pending)
+        self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="valun-http")
+        super().__init__(server_address, handler_cls)
+
+    def _reject_overloaded(self, request):
+        wire = strict_jcs_bytes(
+            SubcentError("E_OVERLOADED", "Server concurrency limit reached").as_dict(),
+            utf16_keys=True,
+        )
+        headers = "".join(f"{k}: {v}\r\n" for k, v in _SECURITY.items())
+        response = (
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Connection: close\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(wire)}\r\n"
+            f"{headers}\r\n"
+        ).encode("ascii") + wire
+        try:
+            request.settimeout(2)
+            request.sendall(response)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def _run_worker(self, request, client_address):
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self._inflight.release()
+
+    def process_request(self, request, client_address):
+        if not self._inflight.acquire(blocking=False):
+            self._reject_overloaded(request)
+            return
+        try:
+            self._pool.submit(self._run_worker, request, client_address)
+        except RuntimeError:
+            self._inflight.release()
+            self.shutdown_request(request)
+
+    def server_close(self):
+        try:
+            self._pool.shutdown(wait=True)
+        finally:
+            super().server_close()
+
     def handle_error(self, request, client_address):
         # Do not log client addresses on disconnected sockets.
         pass
 
 
-def create_http_server(app: SubcentServerApp, host="127.0.0.1", port=8080) -> ThreadingHTTPServer:
-    server = _Server((host, port), _Handler)
+def create_http_server(app: SubcentServerApp, host="127.0.0.1", port=8080, *,
+                       max_workers: int | None = None,
+                       max_pending: int | None = None) -> ThreadingHTTPServer:
+    workers = (
+        int(os.getenv("VALUN_MAX_WORKERS", str(DEFAULT_MAX_WORKERS)))
+        if max_workers is None else max_workers
+    )
+    pending = (
+        int(os.getenv("VALUN_MAX_PENDING", str(DEFAULT_MAX_PENDING)))
+        if max_pending is None else max_pending
+    )
+    server = _Server((host, port), _Handler, max_workers=workers, max_pending=pending)
     server.app = app
     if not app.public_base_url:
         address, bound_port = server.server_address

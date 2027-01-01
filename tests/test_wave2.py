@@ -16,7 +16,7 @@ from server._valun_loader import KeyPair
 from server.app import SubcentServerApp, create_http_server
 from server.errors import SubcentError
 from server.jcs_strict import compute_schema_sha256, strict_jcs_bytes, strict_json_loads
-from server.ledger import ClearingLedger, sign_voucher
+from server.ledger import ClearingLedger, sign_tab_settle, sign_voucher
 from server.protocol import MCP_PROTOCOL_VERSION, parse_inbound_payment
 from server.receipts import verify_receipt_offline
 from server.tools import TOOLS_BY_NAME, audit_diff, extract, verify_domain
@@ -271,7 +271,7 @@ def check_matrix(server, app, payer):
         assert status == 403 and error["error_code"] == "E_SSRF_BLOCKED"
     for kind in ("call", "settlement"):
         if kind == "settlement":
-            status, h, obj = request(server, "/v1/tabs/settle", {"tab_id": tab})
+            status, h, obj = request(server, "/v1/tabs/settle", sign_tab_settle(payer, tab))
             assert status == 200 and obj["batch_compression"] == "3 -> 1"
             assert obj["total_micro"] == 15000 and obj["proof_fragment"] == h["X-Valun-Proof"]
         _, h, latest = request(server, "/receipt/latest")

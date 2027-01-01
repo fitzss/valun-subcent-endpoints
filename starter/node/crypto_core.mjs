@@ -362,6 +362,22 @@ export function signVoucher(kp,values) {
   v.signature_hex = hex(schnorrSign(voucherDigest(v),kp.secretBytes,kp.pubkeyBytes))
   return v
 }
+export function signTabSettle(kp,tabId) {
+  check(matches(tabId,/^[ -~]{1,128}$/))
+  const payload = {tab_id:tabId,payer_pubkey_hex:kp.pubkeyHex}
+  const digest = blake2b256(cat('valun-subcent-tab-settle/1\0',jcsBytes(payload)))
+  return {...payload,signature_hex:hex(schnorrSign(digest,kp.secretBytes,kp.pubkeyBytes))}
+}
+export function verifyTabSettle(body) {
+  check(object(body) && Object.keys(body).every(k=>['tab_id','payer_pubkey_hex','signature_hex'].includes(k)))
+  check(matches(body.tab_id,/^[ -~]{1,128}$/))
+  check(key(body.payer_pubkey_hex) && signature(body.signature_hex),'E_SETTLE_UNAUTHORIZED')
+  const digest = blake2b256(cat('valun-subcent-tab-settle/1\0',jcsBytes({
+    tab_id:body.tab_id,payer_pubkey_hex:body.payer_pubkey_hex})))
+  check(schnorrVerify(Buffer.from(body.signature_hex,'hex'),digest,
+    Buffer.from(body.payer_pubkey_hex,'hex')),'E_SETTLE_UNAUTHORIZED')
+  return {tabId:body.tab_id,payerPubkeyHex:body.payer_pubkey_hex}
+}
 export function verifyVoucher(v,expected) {
   const hash = voucherDigest(v)
   valid(v.endpoint === (expected.expectedEndpoint ?? expected.endpoint) &&

@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import {
   advanceSeenMask, buildReceipt, CALL, check, checkNetwork, checkRoute, computeActionRef,
   computeSchemaSha256, feeMetrics, generateKeyPair, jcsBytes, object, SETTLEMENT,
-  sha256, signVoucher, strictJsonParse, verifyVoucher
+  sha256, signTabSettle, signVoucher, strictJsonParse, verifyTabSettle, verifyVoucher
 } from './crypto_core.mjs'
 import { challenge, clientHeaders, parsePayment, responseHeaders } from './protocol.mjs'
 
@@ -26,6 +26,9 @@ export function createTabClient({keyPair=generateKeyPair(),tabId=randomBytes(16)
         tool_name:toolName,amount_micro:amountMicro,expected_schema_sha256:schemaSha256,issued_at:issuedAt}
       if (actionRef !== undefined) fields.action_ref = actionRef
       return signVoucher(keyPair,fields)
+    },
+    signSettle() {
+      return signTabSettle(keyPair,tabId)
     }}
 }
 
@@ -214,9 +217,9 @@ export function withValunTab(handler,{priceMicro:price,schema,toolName='custom_t
       const body = strictJsonParse(Buffer.concat(chunks))
       check(object(body))
       if (path === '/v1/tabs/settle') {
-        check(!parsePayment(h) && Object.keys(body).every(k=>['tab_id','payer_pubkey_hex'].includes(k)) &&
-          typeof body.tab_id === 'string' && (!('payer_pubkey_hex' in body) || typeof body.payer_pubkey_hex === 'string'))
-        const r = settleTab(body.tab_id,body.payer_pubkey_hex)
+        check(!parsePayment(h))
+        const {tabId,payerPubkeyHex} = verifyTabSettle(body)
+        const r = settleTab(tabId,payerPubkeyHex)
         return send(200,r,{'X-Valun-Proof':r.proof_fragment,'X-Valun-Verify-Url':r.verify_url})
       }
       let args = body

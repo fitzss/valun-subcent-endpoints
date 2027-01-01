@@ -114,7 +114,7 @@ def rejected(server, path, args, headers, status, code):
 
 
 def settle(server, client, lines, total):
-    status, h, batch = request(server, "/v1/tabs/settle", {"tab_id": client.tab_id})
+    status, h, batch = request(server, "/v1/tabs/settle", client.sign_settle())
     assert status == 200 and h["X-Valun-Proof"] == batch["proof_fragment"]
     payload = checked(server, batch["verify_url"])
     n = len(lines)

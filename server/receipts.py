@@ -2,9 +2,10 @@
 
 import base64
 import hmac
+import ipaddress
 import re
 import zlib
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from . import CARD_FLOOR_30C_MICRO, ENDPOINT_PRICES, MPP_CARD_FLOOR_50C_MICRO
 from ._valun_loader import (
@@ -195,6 +196,60 @@ def build_telemetry_receipt(stats: dict, server_kp: KeyPair) -> dict:
     return build_receipt(TELEMETRY_RECEIPT_SCHEMA, {k: stats[k] for k in _TELEMETRY}, server_kp)
 
 
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_URL_PREFIX_ASCII_RE = re.compile(r"^[\x21-\x7e]+$")
+
+
+def _is_valid_http_prefix(before: str) -> bool:
+    """Strictly validate an http(s):// URL prefix before `#proof=v1z.` (parity with Node crypto_core.mjs)."""
+    if not re.match(r"^https?://", before, re.IGNORECASE):
+        return False
+    if not _URL_PREFIX_ASCII_RE.fullmatch(before) or "\\" in before:
+        return False
+    rest = before[before.index("://") + 3 :]
+    auth = re.split(r"[/?]", rest, maxsplit=1)[0]
+    if not auth or "@" in auth:
+        return False
+    try:
+        parts = urlsplit(before)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.fragment:
+        return False
+    if auth.startswith("["):
+        end = auth.find("]")
+        if end < 0:
+            return False
+        host_inner = auth[1:end]
+        port_part = auth[end + 1 :]
+        if "%" in host_inner:
+            return False
+        try:
+            ipaddress.IPv6Address(host_inner)
+        except ValueError:
+            return False
+    else:
+        if "[" in auth or "]" in auth:
+            return False
+        host_inner, colon, port_rest = auth.partition(":")
+        port_part = colon + port_rest
+        if not host_inner or len(host_inner) > 253:
+            return False
+        labels = host_inner.split(".")
+        if not all(_HOST_LABEL_RE.fullmatch(lbl) for lbl in labels):
+            return False
+        if labels[-1].isdigit() or re.fullmatch(r"0[xX][0-9A-Fa-f]+", labels[-1]):
+            try:
+                ipaddress.IPv4Address(host_inner)
+            except ValueError:
+                return False
+    if port_part:
+        if not re.fullmatch(r":[1-9][0-9]{0,4}", port_part) or port is None or not (1 <= port <= 65535):
+            return False
+    return True
+
+
 def verify_receipt_offline(
     fragment_or_url: str, *, expected_server_pubkey_hex: str | None = None
 ) -> dict:
@@ -204,9 +259,15 @@ def verify_receipt_offline(
     query = unquote(before.partition("?")[2])
     if re.search(r"(?:^|[&;?])proof=", query, re.IGNORECASE):
         raise SubcentError("E_QUERY_LEAK_FORBIDDEN", "Proof must stay in the URL fragment")
-    fragment = (after if marker else before).removeprefix("proof=")
-    _check(re.fullmatch(r"v1z\.[A-Za-z0-9_-]+", fragment))
     _check(fragment_or_url.isprintable() and fragment_or_url == fragment_or_url.strip())
+    if marker:
+        _check("#" not in after)
+        _check(before == "" or _is_valid_http_prefix(before))
+        _check(after.startswith("proof="))
+        fragment = after[6:]
+    else:
+        fragment = before
+    _check(len(fragment) <= MAX_PROOF_FRAGMENT_CHARS and re.fullmatch(r"v1z\.[A-Za-z0-9_-]+", fragment))
     try:
         payload_b64 = fragment[4:]
         compressed = base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4))
@@ -217,7 +278,7 @@ def verify_receipt_offline(
             raw_bytes += decomp.flush(MAX_PROOF_BUNDLE_BYTES + 1 - len(raw_bytes))
         _check(len(raw_bytes) <= MAX_PROOF_BUNDLE_BYTES and not decomp.unconsumed_tail
                and decomp.eof and not decomp.unused_data)
-        bundle = decode_proof_fragment(fragment_or_url)
+        bundle = decode_proof_fragment(fragment)
         _check(type(bundle) is dict and raw_bytes == strict_jcs_bytes(bundle, utf16_keys=True))
         _check(set(bundle) == _BUNDLE)
         schema, payload = bundle["schema"], bundle["payload"]

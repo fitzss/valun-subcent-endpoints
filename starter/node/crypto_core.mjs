@@ -275,15 +275,58 @@ export function encodeProofFragment(bundle,{compress=true}={}) {
   check(f.length <= 98304,'E_FRAGMENT_TOO_LARGE')
   return f
 }
+const hostLabelRe = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+function isValidHttpPrefix(before) {
+  if (!/^https?:\/\//i.test(before)) return false
+  if (!/^[\x21-\x7e]+$/.test(before) || before.includes('\\')) return false
+  const rest = before.slice(before.indexOf('://') + 3)
+  const auth = rest.split(/[/?]/, 1)[0]
+  if (!auth || auth.includes('@')) return false
+  let parsed
+  try { parsed = new URL(before) } catch { return false }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname || parsed.hash) return false
+  let portPart = ''
+  if (auth.startsWith('[')) {
+    const end = auth.indexOf(']')
+    if (end < 0 || auth.slice(1, end).includes('%')) return false
+    portPart = auth.slice(end + 1)
+  } else {
+    if (auth.includes('[') || auth.includes(']')) return false
+    const colon = auth.indexOf(':')
+    const hostInner = colon < 0 ? auth : auth.slice(0, colon)
+    portPart = colon < 0 ? '' : auth.slice(colon)
+    if (!hostInner || hostInner.length > 253) return false
+    const labels = hostInner.split('.')
+    if (!labels.every(l => hostLabelRe.test(l))) return false
+    const last = labels[labels.length - 1]
+    if (/^[0-9]+$/.test(last) || /^0x[0-9a-f]+$/i.test(last)) {
+      if (labels.length !== 4 || !labels.every(l => /^(?:0|[1-9][0-9]{0,2})$/.test(l) && Number(l) <= 255))
+        return false
+    }
+  }
+  if (portPart) {
+    if (!/^:[1-9][0-9]{0,4}$/.test(portPart)) return false
+    const port = Number(portPart.slice(1))
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false
+  }
+  return true
+}
 function fragment(raw) {
   check(typeof raw === 'string' && raw.length <= 100352,'E_FRAGMENT_FORMAT')
   const [before, after, ...extra] = raw.split('#')
   const query = before.slice(before.indexOf('?')+1).replace(/%([a-f\d]{2})/gi,(_,s)=>String.fromCharCode(parseInt(s,16)))
   check(!before.includes('?') || !/(?:^|[&;?])proof=/i.test(query),'E_QUERY_LEAK_FORBIDDEN')
   check(!extra.length && raw === raw.trim() && !/[\p{C}]/u.test(raw),'E_FRAGMENT_FORMAT')
-  const f = (after ?? before).replace(/^proof=/,'')
+  let f
+  if (after === undefined) {
+    f = before
+  } else {
+    check(before === '' || isValidHttpPrefix(before),'E_FRAGMENT_FORMAT')
+    check(after.startsWith('proof='),'E_FRAGMENT_FORMAT')
+    f = after.slice(6)
+  }
   check(f.length <= 98304,'E_FRAGMENT_TOO_LARGE')
-  check(/^v1[zj]\.[\w-]+$/.test(f),'E_FRAGMENT_FORMAT')
+  check(/^v1[zj]\.[A-Za-z0-9_-]+$/.test(f),'E_FRAGMENT_FORMAT')
   return f
 }
 export function decodeProofFragment(raw) {

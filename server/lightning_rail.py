@@ -380,13 +380,44 @@ def _is_lnd_permanent_cancel_error(exc: LndRpcError) -> bool:
     return code in (3, 5, 7, 12, 16)
 
 
-def _normalize_lnd_state(raw_state: Any, *, default: str) -> str:
-    text = str(default if raw_state in (None, "") else raw_state).strip().upper()
+def _normalize_lnd_state(raw_state: Any, *, default: str | None = None) -> str:
+    if raw_state is None:
+        if default is None:
+            raise LightningError("missing LND invoice state")
+        text = default
+    elif type(raw_state) is str:
+        text = raw_state.strip().upper()
+        if not text:
+            raise LightningError(f"unknown LND invoice state: {raw_state!r}")
+    else:
+        raise LightningError(f"unknown LND invoice state: {raw_state!r}")
     if text == "CANCELED":
         return "CANCELLED"
     if text in ("OPEN", "ACCEPTED", "SETTLED", "CANCELLED"):
         return text
     raise LightningError(f"unknown LND invoice state: {raw_state!r}")
+
+
+def _parse_lnbits_amount_msat(raw: Any) -> int:
+    """Strictly parse LNbits payment amount in msats; fail closed on negative (outbound) or malformed values."""
+    if type(raw) is int:
+        val = raw
+    elif type(raw) is str:
+        text = raw.strip()
+        if not re.fullmatch(r"-?[0-9]+", text):
+            raise SubcentError("E_LN_UNAVAILABLE", "LNbits returned malformed payment amount")
+        if len(text) > 32:
+            if text.startswith("-") and text[1:].lstrip("0"):
+                raise SubcentError("E_L402_INVALID", "LNbits returned negative (outbound) payment amount")
+            raise SubcentError("E_LN_UNAVAILABLE", "LNbits payment amount out of bounds")
+        val = int(text)
+    else:
+        raise SubcentError("E_LN_UNAVAILABLE", "LNbits returned malformed payment amount")
+    if val < 0:
+        raise SubcentError("E_L402_INVALID", "LNbits returned negative (outbound) payment amount")
+    if val > MAX_INT:
+        raise SubcentError("E_LN_UNAVAILABLE", "LNbits payment amount out of bounds")
+    return val
 
 
 def _parse_lnd_int(raw: Any, *, name: str, allow_zero: bool = True) -> int:
@@ -395,14 +426,14 @@ def _parse_lnd_int(raw: Any, *, name: str, allow_zero: bool = True) -> int:
         raise LightningCapabilityError(f"malformed {name} in LND response")
     if isinstance(raw, str):
         text = raw.strip()
-        if not re.fullmatch(r"[0-9]+", text):
+        if not re.fullmatch(r"[0-9]+", text) or len(text) > 32:
             raise LightningCapabilityError(f"malformed {name} in LND response")
         val = int(text)
     elif isinstance(raw, int):
         val = raw
     else:
         raise LightningCapabilityError(f"malformed {name} in LND response")
-    if val < 0 or (not allow_zero and val == 0):
+    if val < 0 or val > MAX_INT or (not allow_zero and val == 0):
         raise LightningCapabilityError(f"out-of-range {name} in LND response")
     return val
 
@@ -601,7 +632,7 @@ class ValunLndRestAdapter(LndRestAdapter):
             if len(resp_ph) != 32 or not hmac.compare_digest(resp_ph, ph):
                 raise LightningError("LND lookup response r_hash mismatch")
 
-        state = _normalize_lnd_state(resp.get("state"), default="OPEN")
+        state = _normalize_lnd_state(resp.get("state"))
 
         try:
             resp_val_msat = resp.get("value_msat")
@@ -630,7 +661,7 @@ class ValunLndRestAdapter(LndRestAdapter):
             for idx, h in enumerate(raw_htlcs):
                 if not isinstance(h, dict):
                     raise LightningCapabilityError("malformed HTLC entry in LND lookup response")
-                h_state = _normalize_lnd_state(h.get("state"), default="ACCEPTED")
+                h_state = _normalize_lnd_state(h.get("state"))
                 if "amt_msat" not in h:
                     raise LightningCapabilityError("malformed HTLC numeric field in LND lookup response")
                 amt_msat = _parse_lnd_int(h["amt_msat"], name="htlc.amt_msat", allow_zero=False)
@@ -840,18 +871,20 @@ class LndLightningBackend:
                     block_height=block_height,
                 )
             resp = self.adapter._request("GET", f"/v1/invoice/{payment_hash_hex}")
+            if not isinstance(resp, dict):
+                raise LightningError("LND invoice lookup returned unexpected payload")
+            state = _normalize_lnd_state(resp.get("state"))
+            settled_sats = (
+                _parse_lnd_int(resp.get("amt_paid_sat", resp.get("value", 0)), name="amt_paid_sat", allow_zero=True)
+                if state == "SETTLED"
+                else 0
+            )
         except (LndRpcError, LightningCapabilityError, LightningError, urllib.error.URLError, OSError) as exc:
             raise SubcentError("E_LN_UNAVAILABLE", "LND invoice lookup failed") from exc
 
-        raw_state = str(resp.get("state", "OPEN")).strip().upper()
-        if raw_state == "CANCELED":
-            raw_state = "CANCELLED"
-        if raw_state not in ("OPEN", "ACCEPTED", "SETTLED", "CANCELLED"):
-            raw_state = "SETTLED" if resp.get("settled") else "OPEN"
-        settled_sats = int(resp.get("amt_paid_sat", resp.get("value", 0))) if raw_state == "SETTLED" else 0
         return InvoiceStatus(
             payment_hash_hex=payment_hash_hex,
-            state=raw_state,
+            state=state,
             settled_sats=settled_sats,
             coverage_msat=settled_sats * 1000,
         )
@@ -1037,9 +1070,24 @@ class LnbitsLightningBackend:
             headers=self._headers(),
             timeout_sec=self.timeout_sec,
         )
-        paid = bool(resp.get("paid", False))
-        details = resp.get("details") if isinstance(resp.get("details"), dict) else {}
-        amount_msat = abs(int(details.get("amount", 0))) if paid else 0
+        paid = resp.get("paid", False)
+        if type(paid) is not bool:
+            raise SubcentError("E_LN_UNAVAILABLE", "LNbits returned unexpected paid field")
+        raw_details = resp.get("details")
+        if raw_details is not None and not isinstance(raw_details, dict):
+            raise SubcentError("E_LN_UNAVAILABLE", "LNbits returned unexpected details payload")
+        details = raw_details if isinstance(raw_details, dict) else {}
+        parsed_amount_msat = (
+            _parse_lnbits_amount_msat(details["amount"])
+            if ("amount" in details and details["amount"] is not None)
+            else None
+        )
+        if paid:
+            if parsed_amount_msat is None or parsed_amount_msat <= 0:
+                raise SubcentError("E_L402_INVALID", "LNbits paid invoice missing positive payment amount")
+            amount_msat = parsed_amount_msat
+        else:
+            amount_msat = 0
         return InvoiceStatus(
             payment_hash_hex=payment_hash_hex,
             state="SETTLED" if paid else "OPEN",

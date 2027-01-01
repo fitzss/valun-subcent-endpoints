@@ -45,7 +45,7 @@ _SECURITY = {
     "Referrer-Policy": "no-referrer", "X-Valun-Custody-Micro": "0",
     "Cache-Control": "no-store",
 }
-_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
+_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 _ROUTES = {
     spec.path.replace("/v1/", "/v1/" + prefix): (spec, prefix.rstrip("/"))
     for spec in TOOLS_BY_PATH.values() for prefix in ("", "x402/", "mpp/", "l402/")

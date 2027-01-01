@@ -45,9 +45,15 @@ test('strict JSON and bounded proof decoding',()=>{
   assert.equal(jcsBytes(strictJsonParse(raw)).toString(),raw)
   const f = encodeProofFragment({a:1})
   assert.deepEqual(decodeProofFragment('#proof='+f),{a:1})
+  assert.deepEqual(decodeProofFragment('https://valun.tech/verify/#proof='+f),{a:1})
   assert.deepEqual(decodeProofFragment(encodeProofFragment({a:1},{compress:false})),{a:1})
   for (const prefix of ['?proof=','https://example.org/?pr%6fof=x#proof=','/?a=1&Proof='])
     assert.throws(()=>verifyReceiptOffline(prefix+f),failure('E_QUERY_LEAK_FORBIDDEN'))
+  for (const bad of ['#'+f,'proof='+f,'verify#proof='+f,'/verify/#proof='+f,
+    'javascript:void(0)#proof='+f,'http:example.org/verify#proof='+f,'https://valun.tech/verify/#'+f]) {
+    assert.throws(()=>decodeProofFragment(bad),failure('E_FRAGMENT_FORMAT'))
+    assert.throws(()=>verifyReceiptOffline(bad),failure('E_BUNDLE_FORMAT'))
+  }
   assert.throws(()=>decodeProofFragment(f+'='))
   for (const b of [deflateRawSync(Buffer.alloc(131073)),deflateRawSync('{"a":1,"a":2}'),
     Buffer.concat([deflateRawSync('{}'),Buffer.from('x')]),deflateRawSync('{}').subarray(0,-1)])
@@ -256,7 +262,8 @@ test('Worker local discovery, edge preflight, clean proxy and failures',async()=
     const req = new Request('https://edge.example'+path,{method:body === undefined ? 'GET' : 'POST',body,headers})
     const r = await worker.fetch(req,{...env,...extra})
     assert.equal(r.headers.get('X-Valun-Custody-Micro'),'0')
-    assert.match(r.headers.get('Content-Security-Policy'),/default-src 'none'/)
+    assert.equal(r.headers.get('Content-Security-Policy'),
+      "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
     assert.equal(r.headers.get('X-Frame-Options'),'DENY')
     return r
   }

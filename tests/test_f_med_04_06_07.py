@@ -1,10 +1,12 @@
-"""Regression tests for F-MED-04 (BigInt telemetry & price_micro_to_sats bounds) and F-MED-06 (sliding 60s retry-loop window)."""
+"""Regression tests for F-MED-04 (BigInt telemetry & price_micro_to_sats bounds), F-MED-06 (sliding 60s retry-loop window), and F-MED-07 (LNbits negative-amount guard, fail-closed LND states, worker trim + CSP hardening, and URL prefix parity)."""
 
 from __future__ import annotations
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sqlite3
 import subprocess
@@ -32,8 +34,14 @@ from server.jcs_strict import (
     strict_json_loads,
 )
 from server.ledger import ClearingLedger, DEFAULT_RETRY_WINDOW_SEC, sign_voucher
-from server.lightning_rail import MockLightningBackend, price_micro_to_sats
+from server.lightning_rail import (
+    LnbitsLightningBackend,
+    LndLightningBackend,
+    MockLightningBackend,
+    price_micro_to_sats,
+)
 from server.receipts import (
+    CALL_RECEIPT_SCHEMA,
     L402_RECEIPT_SCHEMA,
     TELEMETRY_RECEIPT_SCHEMA,
     build_receipt,
@@ -1159,3 +1167,563 @@ def test_f_med_06_http_and_mcp_e2e_minute_boundary_deduplication(monkeypatch, ra
             assert st["retry_loops_killed"] == 2
             assert st["custody_held_micro"] == 0
             assert st["leaked_micro"] == 0
+
+
+# ---------------------------------------------------------------------------
+# F-MED-07: LNbits negative-amount guard, fail-closed LND states,
+#           worker .trim() + CSP hardening, and Python/Node URL prefix parity
+# ---------------------------------------------------------------------------
+
+EXPECTED_HARDENED_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+
+
+def test_f_med_07_lnbits_rejects_negative_and_malformed_amounts():
+    """LNbits lookup_invoice must reject negative (outbound) amounts instead of applying abs()."""
+    api_key = "k1"
+    state: dict[str, object] = {"payload": {"paid": True, "details": {"amount": 4000}}}
+
+    class FakeLnbits(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            assert self.headers.get("X-Api-Key") == api_key
+            wire = json.dumps(state["payload"]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(wire)))
+            self.end_headers()
+            self.wfile.write(wire)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeLnbits)
+    ph = hashlib.sha256(b"f-med-07-lnbits-lookup").hexdigest()
+    with serving(srv):
+        backend = LnbitsLightningBackend(
+            base_url=f"http://127.0.0.1:{srv.server_port}",
+            api_key=api_key,
+        )
+
+        # Positive incoming paid invoices (int and digit string) succeed.
+        for raw_amt in (4000, "4000"):
+            state["payload"] = {"paid": True, "details": {"amount": raw_amt}}
+            st = backend.lookup_invoice(ph)
+            assert st.state == "SETTLED"
+            assert st.settled_sats == 4
+            assert st.coverage_msat == 4000
+
+        # Unpaid incoming invoices return OPEN with zero settled/coverage.
+        for unpaid_payload in (
+            {"paid": False, "details": {"amount": 4000}},
+            {"paid": False, "details": {}},
+            {"paid": False},
+        ):
+            state["payload"] = unpaid_payload
+            st = backend.lookup_invoice(ph)
+            assert st.state == "OPEN"
+            assert st.settled_sats == 0
+            assert st.coverage_msat == 0
+
+        # Negative (outbound) LNbits amounts MUST fail closed with E_L402_INVALID (never abs()).
+        for neg_payload in (
+            {"paid": True, "details": {"amount": -4000}},
+            {"paid": True, "details": {"amount": -1}},
+            {"paid": True, "details": {"amount": "-4000"}},
+            {"paid": True, "details": {"amount": "-" + "9" * 50}},
+            {"paid": False, "details": {"amount": -4000}},
+            {"paid": False, "details": {"amount": "-1"}},
+        ):
+            state["payload"] = neg_payload
+            with pytest.raises(SubcentError) as exc_info:
+                backend.lookup_invoice(ph)
+            assert exc_info.value.code == "E_L402_INVALID", neg_payload
+
+        # Paid invoice with zero or missing amount MUST fail closed with E_L402_INVALID.
+        for zero_payload in (
+            {"paid": True, "details": {"amount": 0}},
+            {"paid": True, "details": {"amount": "0"}},
+            {"paid": True, "details": {}},
+            {"paid": True},
+        ):
+            state["payload"] = zero_payload
+            with pytest.raises(SubcentError) as exc_info:
+                backend.lookup_invoice(ph)
+            assert exc_info.value.code == "E_L402_INVALID", zero_payload
+
+        # Malformed types / overflow / non-bool paid / non-dict details fail closed with E_LN_UNAVAILABLE.
+        for bad_payload in (
+            {"paid": True, "details": {"amount": True}},
+            {"paid": True, "details": {"amount": False}},
+            {"paid": True, "details": {"amount": 4000.5}},
+            {"paid": True, "details": {"amount": "not-an-int"}},
+            {"paid": True, "details": {"amount": MAX_INT + 1}},
+            {"paid": True, "details": {"amount": "9" * 50}},
+            {"paid": "false", "details": {"amount": 4000}},
+            {"paid": 1, "details": {"amount": 4000}},
+            {"paid": None, "details": {"amount": 4000}},
+            {"paid": True, "details": ["bad"]},
+            {"paid": True, "details": "bad"},
+        ):
+            state["payload"] = bad_payload
+            with pytest.raises(SubcentError) as exc_info:
+                backend.lookup_invoice(ph)
+            assert exc_info.value.code == "E_LN_UNAVAILABLE", bad_payload
+
+
+def test_f_med_07_lnd_fails_closed_on_unknown_invoice_states():
+    """Both non-hold (/v1/invoice) and hold (/v2/invoices/lookup) LND lookups must fail closed on unknown states."""
+    mac_hex = "cd" * 16
+    ph_bytes = hashlib.sha256(b"f-med-07-lnd-state").digest()
+    ph_hex = ph_bytes.hex()
+    state: dict[str, object] = {
+        "v1_resp": {"state": "OPEN", "settled": False, "value": "8", "amt_paid_sat": "0"},
+        "v2_resp": {
+            "r_hash": base64.b64encode(ph_bytes).decode("ascii"),
+            "state": "OPEN",
+            "value_msat": "8000",
+            "htlcs": [],
+        },
+    }
+
+    class FakeLndStates(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, code, obj):
+            wire = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(wire)))
+            self.end_headers()
+            self.wfile.write(wire)
+
+        def do_GET(self):
+            assert self.headers.get("Grpc-Metadata-macaroon") == mac_hex
+            if self.path == "/v1/getinfo":
+                return self._send_json(
+                    200,
+                    {
+                        "identity_pubkey": "02" + "22" * 32,
+                        "version": "0.18.3-beta",
+                        "block_height": 870_000,
+                        "synced_to_chain": True,
+                        "synced_to_graph": True,
+                        "chains": [{"chain": "bitcoin", "network": "mainnet"}],
+                    },
+                )
+            if self.path.startswith("/v1/invoice/"):
+                return self._send_json(200, state["v1_resp"])
+            if self.path.startswith("/v2/invoices/lookup"):
+                if "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" in self.path:
+                    return self._send_json(404, {"code": 5, "message": "unable to locate invoice", "details": []})
+                return self._send_json(200, state["v2_resp"])
+            return self._send_json(404, {"error": "not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeLndStates)
+    with serving(srv):
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+        std_backend = LndLightningBackend(rest_url=base_url, macaroon_hex=mac_hex, hold_invoice=False)
+        hold_backend = LndLightningBackend(rest_url=base_url, macaroon_hex=mac_hex, hold_invoice=True)
+
+        # 1. Valid canonical states on non-hold /v1/invoice/{hash}.
+        for raw_st, expected_st, paid_sat, expected_sats in (
+            ("OPEN", "OPEN", "0", 0),
+            ("ACCEPTED", "ACCEPTED", "0", 0),
+            ("SETTLED", "SETTLED", "8", 8),
+            ("CANCELED", "CANCELLED", "0", 0),
+            ("CANCELLED", "CANCELLED", "0", 0),
+            (" settled ", "SETTLED", "8", 8),
+        ):
+            state["v1_resp"] = {
+                "state": raw_st,
+                "settled": expected_st == "SETTLED",
+                "value": "8",
+                "amt_paid_sat": paid_sat,
+            }
+            res = std_backend.lookup_invoice(ph_hex)
+            assert res.state == expected_st
+            assert res.settled_sats == expected_sats
+            assert res.coverage_msat == expected_sats * 1000
+
+        # 2. Unknown / missing / malformed states on /v1/invoice/{hash} MUST fail closed (never coerce via settled).
+        for bad_v1 in (
+            {"state": "UNKNOWN", "settled": True, "amt_paid_sat": "8"},
+            {"state": "PENDING", "settled": False, "amt_paid_sat": "0"},
+            {"state": "EXPIRED", "settled": True, "amt_paid_sat": "8"},
+            {"state": "FUTURE_LND_STATE", "settled": True, "amt_paid_sat": "8"},
+            {"state": "", "settled": True, "amt_paid_sat": "8"},
+            {"state": "   ", "settled": False, "amt_paid_sat": "0"},
+            {"state": None, "settled": True, "amt_paid_sat": "8"},
+            {"settled": True, "amt_paid_sat": "8"},
+            {"settled": False},
+            {"state": 1, "settled": True, "amt_paid_sat": "8"},
+            {"state": True, "settled": True, "amt_paid_sat": "8"},
+            {"state": ["SETTLED"], "settled": True, "amt_paid_sat": "8"},
+            {"state": "SETTLED", "settled": True, "amt_paid_sat": "-8"},
+            {"state": "SETTLED", "settled": True, "amt_paid_sat": True},
+            {"state": "SETTLED", "settled": True, "amt_paid_sat": 8.5},
+            {"state": "SETTLED", "settled": True, "amt_paid_sat": "bad"},
+        ):
+            state["v1_resp"] = bad_v1
+            with pytest.raises(SubcentError) as exc_info:
+                std_backend.lookup_invoice(ph_hex)
+            assert exc_info.value.code == "E_LN_UNAVAILABLE", bad_v1
+
+        # 3. Unknown / missing / malformed invoice or HTLC states on hold /v2/invoices/lookup also fail closed.
+        base_v2 = {
+            "r_hash": base64.b64encode(ph_bytes).decode("ascii"),
+            "value_msat": "8000",
+            "htlcs": [],
+        }
+        for bad_v2 in (
+            {**base_v2, "state": "UNKNOWN_HOLD_STATE"},
+            {**base_v2, "state": ""},
+            {**base_v2, "state": None},
+            {**base_v2},
+            {**base_v2, "state": 3},
+            {
+                **base_v2,
+                "state": "ACCEPTED",
+                "htlcs": [
+                    {
+                        "chan_id": "1",
+                        "htlc_index": "0",
+                        "amt_msat": "8000",
+                        "accept_height": 870_000,
+                        "expiry_height": 870_200,
+                        "state": "MYSTERY_HTLC",
+                    }
+                ],
+            },
+            {
+                **base_v2,
+                "state": "ACCEPTED",
+                "htlcs": [
+                    {
+                        "chan_id": "1",
+                        "htlc_index": "0",
+                        "amt_msat": "8000",
+                        "accept_height": 870_000,
+                        "expiry_height": 870_200,
+                    }
+                ],
+            },
+        ):
+            state["v2_resp"] = bad_v2
+            with pytest.raises(SubcentError) as exc_info:
+                hold_backend.lookup_invoice(ph_hex, expected_msat=8000)
+            assert exc_info.value.code == "E_LN_UNAVAILABLE", bad_v2
+
+
+def test_f_med_07_csp_hardening_and_worker_x_valun_rail_trim():
+    """Origin and Worker both emit hardened CSP, and Worker trims x-valun-rail & x-payment-protocol."""
+    backend = MockLightningBackend(hold_invoice=False)
+    with ClearingLedger(":memory:") as ledger:
+        app = SubcentServerApp(ledger, ln_backend=backend)
+        with serving(create_http_server(app, port=0)) as server:
+            # 1. Origin HTML endpoints all emit exact hardened CSP.
+            for path, hdrs in (
+                ("/", {}),
+                ("/strip", {}),
+                ("/stats?format=html", {}),
+                ("/stats", {"Accept": "text/html"}),
+            ):
+                status, resp_hdrs, _ = raw_request(server, path, headers=hdrs)
+                assert status == 200
+                assert resp_hdrs["Content-Security-Policy"] == EXPECTED_HARDENED_CSP
+                assert resp_hdrs["X-Frame-Options"] == "DENY"
+                assert resp_hdrs["X-Valun-Custody-Micro"] == "0"
+
+            # 2. Cloudflare Worker: hardened CSP + .trim() on x-valun-rail / x-payment-protocol
+            #    (tested with both standard Request and a custom non-auto-trimming header stub).
+            worker_script = r"""
+            import { createWorkerHandler } from './deploy/cloudflare/worker.mjs'
+            import { jcsBytes, strictJsonParse } from './starter/node/crypto_core.mjs'
+            let buf = ''
+            for await (const c of process.stdin) buf += c
+            const { port } = strictJsonParse(buf)
+            let originCalls = 0
+            const worker = createWorkerHandler({
+              fetch: async req => {
+                originCalls++
+                const path = new URL(req.url).pathname
+                return fetch('http://127.0.0.1:' + port + path, {
+                  method: req.method,
+                  headers: req.headers,
+                  body: req.body ? await req.arrayBuffer() : undefined,
+                })
+              }
+            })
+            const env = { ORIGIN_URL: 'https://origin.example', EDGE_FAST_402: '1' }
+
+            // Non-auto-trimming header stub to exercise worker.mjs .trim() directly even when
+            // WHATWG Headers would otherwise strip OWS before route() sees it.
+            function rawReq(path, bodyStr, headerPairs) {
+              const map = new Map(headerPairs.map(([k, v]) => [k.toLowerCase(), v]))
+              const bytes = new TextEncoder().encode(bodyStr)
+              return {
+                url: 'https://edge.example' + path,
+                method: 'POST',
+                headers: {
+                  get: k => map.has(k.toLowerCase()) ? map.get(k.toLowerCase()) : null,
+                  has: k => map.has(k.toLowerCase()),
+                },
+                body: new ReadableStream({
+                  start(ctrl) { ctrl.enqueue(bytes); ctrl.close() }
+                }),
+              }
+            }
+
+            const health = await worker(new Request('https://edge.example/healthz'), env)
+            const fastX402 = await worker(new Request('https://edge.example/v1/extract', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{"url":"https://example.org/"}',
+            }), env)
+            const callsBeforeTrimmedL402 = originCalls
+            const trimmedL402 = await worker(
+              rawReq('/v1/extract', '{"url":"https://example.org/"}', [
+                ['Content-Type', 'application/json'],
+                ['X-Valun-Rail', ' \t L402  \t'],
+              ]),
+              env,
+            )
+            const callsAfterTrimmedL402 = originCalls
+            const trimmedMppRail = await worker(
+              rawReq('/v1/extract', '{"url":"https://example.org/"}', [
+                ['Content-Type', 'application/json'],
+                ['X-Valun-Rail', '  mpp  '],
+              ]),
+              env,
+            )
+            const trimmedMppProto = await worker(
+              rawReq('/v1/extract', '{"url":"https://example.org/"}', [
+                ['Content-Type', 'application/json'],
+                ['X-Payment-Protocol', '  MPP '],
+              ]),
+              env,
+            )
+            const badRail = await worker(
+              rawReq('/v1/extract', '{"url":"https://example.org/"}', [
+                ['Content-Type', 'application/json'],
+                ['X-Valun-Rail', '  bogus  '],
+              ]),
+              env,
+            )
+            const routeMismatch = await worker(
+              rawReq('/v1/x402/extract', '{"url":"https://example.org/"}', [
+                ['Content-Type', 'application/json'],
+                ['X-Valun-Rail', '  l402  '],
+              ]),
+              env,
+            )
+            const out = {
+              healthCsp: health.headers.get('content-security-policy'),
+              fastX402Csp: fastX402.headers.get('content-security-policy'),
+              trimmedL402Status: trimmedL402.status,
+              trimmedL402Csp: trimmedL402.headers.get('content-security-policy'),
+              trimmedL402WwwAuth: trimmedL402.headers.get('www-authenticate'),
+              trimmedL402HasPayReq: trimmedL402.headers.has('payment-required'),
+              trimmedL402ForwardedToOrigin: callsAfterTrimmedL402 - callsBeforeTrimmedL402,
+              trimmedMppRailStatus: trimmedMppRail.status,
+              trimmedMppRailWwwAuth: trimmedMppRail.headers.get('www-authenticate'),
+              trimmedMppRailHasPayReq: trimmedMppRail.headers.has('payment-required'),
+              trimmedMppProtoStatus: trimmedMppProto.status,
+              trimmedMppProtoWwwAuth: trimmedMppProto.headers.get('www-authenticate'),
+              badRailStatus: badRail.status,
+              badRailCsp: badRail.headers.get('content-security-policy'),
+              badRailCode: (await badRail.json()).error_code,
+              routeMismatchStatus: routeMismatch.status,
+              routeMismatchCode: (await routeMismatch.json()).error_code,
+              totalOriginCalls: originCalls,
+            }
+            process.stdout.write(jcsBytes(out).toString('utf8'))
+            """
+            res = _run_node_json(worker_script, {"port": server.server_port})
+            assert res["healthCsp"] == EXPECTED_HARDENED_CSP
+            assert res["fastX402Csp"] == EXPECTED_HARDENED_CSP
+            assert res["trimmedL402Csp"] == EXPECTED_HARDENED_CSP
+            assert res["badRailCsp"] == EXPECTED_HARDENED_CSP
+            assert res["trimmedL402Status"] == 402
+            assert res["trimmedL402ForwardedToOrigin"] == 1
+            assert res["trimmedL402HasPayReq"] is False
+            assert res["trimmedL402WwwAuth"].startswith('L402 macaroon="')
+            assert res["trimmedMppRailStatus"] == 402
+            assert res["trimmedMppRailHasPayReq"] is False
+            assert res["trimmedMppRailWwwAuth"].startswith("Payment ")
+            assert res["trimmedMppProtoStatus"] == 402
+            assert res["trimmedMppProtoWwwAuth"].startswith("Payment ")
+            assert res["badRailStatus"] == 400
+            assert res["badRailCode"] == "E_HTTP402_INVALID"
+            assert res["routeMismatchStatus"] == 400
+            assert res["routeMismatchCode"] == "E_HTTP402_INVALID"
+            assert res["totalOriginCalls"] == 1
+
+
+def test_f_med_07_strict_proof_url_prefix_parity_python_and_node():
+    """Python verify_receipt_offline and Node verifyReceiptOffline must agree 100% on URL prefix envelopes."""
+    kp = KeyPair.from_seed(b"f-med-07-url-prefix-parity")
+    pub_hex = kp.pubkey.hex()
+    extract = TOOLS_BY_NAME["extract"]
+    receipt = build_receipt(
+        CALL_RECEIPT_SCHEMA,
+        {
+            "unit": "USD_MICRO",
+            "custody_held_micro": 0,
+            "leaked_micro": 0,
+            "tab_id_sha256": hashlib.sha256(b"tab-prefix").hexdigest(),
+            "calls_count": 1,
+            "total_micro": extract.price_micro_usd,
+            "tab_cap_micro": 500_000,
+            "action_ref": hashlib.sha256(b"act-prefix").hexdigest(),
+            "input_sha256": hashlib.sha256(b"{}").hexdigest(),
+            "output_sha256": hashlib.sha256(b'{"ok":true}').hexdigest(),
+            "schema_sha256": extract.schema_sha256,
+            "seq": 1,
+            "seq_max": 2048,
+            "endpoint": extract.path,
+            "tool_name": extract.name,
+            "rail": "x402",
+            "protocol": "x402",
+            "payment_rail": "x402-testnet",
+            "amount_micro": extract.price_micro_usd,
+            "created_at": 1_800_000_000,
+        },
+        kp,
+    )
+    frag = receipt["proof_fragment"]
+    assert frag.startswith("v1z.")
+
+    valid_cases = [
+        frag,
+        f"#proof={frag}",
+        f"https://valun.tech/verify/#proof={frag}",
+        f"https://valun.tech/verify#proof={frag}",
+        f"https://valun.tech#proof={frag}",
+        f"http://127.0.0.1:8080/verify/#proof={frag}",
+        f"http://localhost:3000/verify#proof={frag}",
+        f"https://[::1]:8443/verify/#proof={frag}",
+        f"https://[2001:db8::1]/verify/#proof={frag}",
+        f"HTTPS://valun.tech/verify/?v=1&mode=offline#proof={frag}",
+    ]
+
+    query_leak_cases = [
+        f"?proof={frag}",
+        f"https://valun.tech/verify/?proof={frag}",
+        f"https://valun.tech/verify/?a=1&pr%6fof={frag}",
+        f"https://valun.tech/verify/?pr%6fof=x#proof={frag}",
+        f"/?a=1&Proof={frag}",
+        f"https://valun.tech/verify/?a=1;proof=x#proof={frag}",
+        f"javascript:void(0)?proof={frag}",
+    ]
+
+    # Comprehensive envelope / prefix rejection matrix (including all F-INFO-04 / 01_envelope_url_diff cases).
+    rejected_cases = [
+        # Missing `proof=` or missing `#`
+        f"#{frag}",
+        f"https://valun.tech/verify/#{frag}",
+        f"proof={frag}",
+        f"#PROOF={frag}",
+        f"https://valun.tech/verify/#PROOF={frag}",
+        f"#a=1&proof={frag}",
+        f"https://valun.tech/verify/#a=1&proof={frag}",
+        f"https://valun.tech/verify/#proof={frag}#extra",
+        f"https://valun.tech/verify/#a#proof={frag}",
+        # Relative, root-relative, and protocol-relative prefixes
+        f"verify#proof={frag}",
+        f"verify.html#proof={frag}",
+        f"foo/bar#proof={frag}",
+        f"/verify/#proof={frag}",
+        f"//valun.tech/verify/#proof={frag}",
+        # Non-HTTP schemes
+        f"javascript:void(0)#proof={frag}",
+        f"javascript://valun.tech/%0aalert(1)#proof={frag}",
+        f"data:text/html,hi#proof={frag}",
+        f"ftp://valun.tech/verify/#proof={frag}",
+        f"file:///etc/passwd#proof={frag}",
+        f"mailto:a@b.com#proof={frag}",
+        f"blob:https://valun.tech/uuid#proof={frag}",
+        # Malformed HTTP(S) prefixes (JS-vs-Python URL parser differentials)
+        f"http:valun.tech/verify#proof={frag}",
+        f"https://#proof={frag}",
+        f"https:///verify/#proof={frag}",
+        f"https://:8080/verify/#proof={frag}",
+        "https://" + "user:pass@valun.tech/verify/#proof=" + frag,
+        f"https://user@valun.tech/verify/#proof={frag}",
+        f"https://@valun.tech/verify/#proof={frag}",
+        f"https://valun.tech\\evil/#proof={frag}",
+        f"https://valun.tech/verify /#proof={frag}",
+        f"https://exam<ple.com/verify/#proof={frag}",
+        f"https://999.999.999.999/verify/#proof={frag}",
+        f"https://127.1/verify/#proof={frag}",
+        f"https://0177.0.0.1/verify/#proof={frag}",
+        f"https://0x7f000001/verify/#proof={frag}",
+        f"https://[not-ipv6]/verify/#proof={frag}",
+        f"https://[fe80::1%25eth0]/verify/#proof={frag}",
+        f"https://valun.tech:/verify/#proof={frag}",
+        f"https://valun.tech:0/verify/#proof={frag}",
+        f"https://valun.tech:080/verify/#proof={frag}",
+        f"https://valun.tech:99999/verify/#proof={frag}",
+        f"https://valun.tech:+80/verify/#proof={frag}",
+        f"https://valun..tech/verify/#proof={frag}",
+        f"https://-bad.example/verify/#proof={frag}",
+        # Leading/trailing whitespace & control characters
+        f" {receipt['verify_url']}",
+        f"{receipt['verify_url']}\n",
+        f"https://valun.tech/verify/\x00#proof={frag}",
+    ]
+
+    all_cases = (
+        [(c, "OK") for c in valid_cases]
+        + [(c, "E_QUERY_LEAK_FORBIDDEN") for c in query_leak_cases]
+        + [(c, "E_BUNDLE_FORMAT") for c in rejected_cases]
+    )
+
+    py_outcomes: list[str] = []
+    for raw, expected in all_cases:
+        try:
+            verified = verify_receipt_offline(raw, expected_server_pubkey_hex=pub_hex)
+            assert verified["ok"] is True
+            assert verified["proof_fragment"] == frag
+            assert verified["bundle"] == receipt["bundle"]
+            py_outcomes.append("OK")
+        except SubcentError as exc:
+            py_outcomes.append(exc.code)
+        assert py_outcomes[-1] == expected, f"Python mismatch for {raw!r}: got {py_outcomes[-1]}, expected {expected}"
+
+    node_script = """
+    import { decodeProofFragment, jcsBytes, strictJsonParse, verifyReceiptOffline } from './starter/node/crypto_core.mjs'
+    let buf = ''
+    for await (const c of process.stdin) buf += c
+    const { pub, frag, cases } = strictJsonParse(buf)
+    const verifyOutcomes = cases.map(raw => {
+      try {
+        const res = verifyReceiptOffline(raw, { expectedServerPubkeyHex: pub })
+        return res.ok && res.proof_fragment === frag ? 'OK' : 'MISMATCH'
+      } catch (e) {
+        return e?.code ?? 'NO_CODE'
+      }
+    })
+    const decodeOutcomes = cases.map(raw => {
+      try {
+        decodeProofFragment(raw)
+        return 'OK'
+      } catch (e) {
+        return e?.code ?? 'NO_CODE'
+      }
+    })
+    process.stdout.write(jcsBytes({ verifyOutcomes, decodeOutcomes }).toString('utf8'))
+    """
+    node_res = _run_node_json(
+        node_script,
+        {"pub": pub_hex, "frag": frag, "cases": [c for c, _ in all_cases]},
+    )
+
+    assert node_res["verifyOutcomes"] == py_outcomes
+    for (raw, expected), dec_code in zip(all_cases, node_res["decodeOutcomes"], strict=True):
+        expected_dec = "OK" if expected == "OK" else (
+            "E_QUERY_LEAK_FORBIDDEN" if expected == "E_QUERY_LEAK_FORBIDDEN" else "E_FRAGMENT_FORMAT"
+        )
+        assert dec_code == expected_dec, f"Node decodeProofFragment mismatch for {raw!r}: got {dec_code}, expected {expected_dec}"

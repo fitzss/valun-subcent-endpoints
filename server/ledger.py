@@ -1,6 +1,7 @@
 """Voucher authorization and atomic, integer-only tab clearing."""
 
 import hashlib
+import hmac
 import inspect
 import os
 import re
@@ -190,6 +191,20 @@ def verify_tab_settle(payload: Mapping[str, Any]) -> tuple[str, str]:
     return tab_id, payer_pubkey_hex
 
 
+_L402_PAYMENTS_TABLE_SQL = """CREATE TABLE IF NOT EXISTS l402_payments(
+        payment_hash TEXT PRIMARY KEY, endpoint TEXT NOT NULL, tool_name TEXT NOT NULL,
+        protocol TEXT NOT NULL, transport TEXT NOT NULL CHECK(transport IN ('http','mcp')),
+        payment_rail TEXT NOT NULL, amount_micro INTEGER NOT NULL, amount_sats INTEGER NOT NULL,
+        hold_invoice INTEGER NOT NULL CHECK(hold_invoice IN (0,1)),
+        status TEXT NOT NULL CHECK(status IN ('PENDING','SETTLING','SETTLED','CANCELLED')),
+        bolt11 TEXT NOT NULL, hold_preimage_hex TEXT, schema_sha256 TEXT NOT NULL,
+        input_sha256 TEXT, output_sha256 TEXT, receipt_fragment TEXT,
+        response_json TEXT, receipt_json TEXT,
+        created_at INTEGER NOT NULL, settling_at INTEGER, settled_at INTEGER,
+        expires_at INTEGER,
+        is_benchmark INTEGER NOT NULL DEFAULT 0 CHECK(is_benchmark IN (0,1))
+    )"""
+
 _TABLES = (
     """CREATE TABLE IF NOT EXISTS server_meta(
         id INTEGER PRIMARY KEY CHECK(id=1), server_pubkey_hex TEXT NOT NULL,
@@ -225,18 +240,7 @@ _TABLES = (
         id INTEGER PRIMARY KEY CHECK(id=1), kind TEXT NOT NULL, proof_fragment TEXT NOT NULL,
         bundle_json TEXT NOT NULL, updated_at INTEGER NOT NULL
     )""",
-    """CREATE TABLE IF NOT EXISTS l402_payments(
-        payment_hash TEXT PRIMARY KEY, endpoint TEXT NOT NULL, tool_name TEXT NOT NULL,
-        protocol TEXT NOT NULL, transport TEXT NOT NULL CHECK(transport IN ('http','mcp')),
-        payment_rail TEXT NOT NULL, amount_micro INTEGER NOT NULL, amount_sats INTEGER NOT NULL,
-        hold_invoice INTEGER NOT NULL CHECK(hold_invoice IN (0,1)),
-        status TEXT NOT NULL CHECK(status IN ('PENDING','SETTLED','CANCELLED')),
-        bolt11 TEXT NOT NULL, hold_preimage_hex TEXT, schema_sha256 TEXT NOT NULL,
-        input_sha256 TEXT, output_sha256 TEXT, receipt_fragment TEXT,
-        created_at INTEGER NOT NULL, settled_at INTEGER,
-        expires_at INTEGER,
-        is_benchmark INTEGER NOT NULL DEFAULT 0 CHECK(is_benchmark IN (0,1))
-    )""",
+    _L402_PAYMENTS_TABLE_SQL,
 )
 
 
@@ -374,11 +378,41 @@ class ClearingLedger:
                 tab_cols = {r[1] for r in db.execute("PRAGMA table_info(tabs)").fetchall()}
                 if "is_benchmark" not in tab_cols:
                     db.execute("ALTER TABLE tabs ADD COLUMN is_benchmark INTEGER NOT NULL DEFAULT 0")
-                l402_cols = {r[1] for r in db.execute("PRAGMA table_info(l402_payments)").fetchall()}
-                if "expires_at" not in l402_cols:
-                    db.execute("ALTER TABLE l402_payments ADD COLUMN expires_at INTEGER")
-                if "is_benchmark" not in l402_cols:
-                    db.execute("ALTER TABLE l402_payments ADD COLUMN is_benchmark INTEGER NOT NULL DEFAULT 0")
+                l402_ddl_row = db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='l402_payments'"
+                ).fetchone()
+                l402_ddl = l402_ddl_row[0] if l402_ddl_row and l402_ddl_row[0] else ""
+                if "'SETTLING'" not in l402_ddl:
+                    old_cols = {r[1] for r in db.execute("PRAGMA table_info(l402_payments)").fetchall()}
+                    db.execute("ALTER TABLE l402_payments RENAME TO _l402_payments_legacy")
+                    db.execute(_L402_PAYMENTS_TABLE_SQL)
+                    copy_cols = [
+                        col for col in (
+                            "payment_hash", "endpoint", "tool_name", "protocol", "transport",
+                            "payment_rail", "amount_micro", "amount_sats", "hold_invoice", "status",
+                            "bolt11", "hold_preimage_hex", "schema_sha256", "input_sha256",
+                            "output_sha256", "receipt_fragment", "response_json", "receipt_json",
+                            "created_at", "settling_at", "settled_at", "expires_at", "is_benchmark",
+                        )
+                        if col in old_cols
+                    ]
+                    col_list = ", ".join(copy_cols)
+                    db.execute(
+                        f"INSERT INTO l402_payments({col_list}) SELECT {col_list} FROM _l402_payments_legacy"
+                    )
+                    db.execute("DROP TABLE _l402_payments_legacy")
+                else:
+                    l402_cols = {r[1] for r in db.execute("PRAGMA table_info(l402_payments)").fetchall()}
+                    if "expires_at" not in l402_cols:
+                        db.execute("ALTER TABLE l402_payments ADD COLUMN expires_at INTEGER")
+                    if "is_benchmark" not in l402_cols:
+                        db.execute("ALTER TABLE l402_payments ADD COLUMN is_benchmark INTEGER NOT NULL DEFAULT 0")
+                    if "response_json" not in l402_cols:
+                        db.execute("ALTER TABLE l402_payments ADD COLUMN response_json TEXT")
+                    if "receipt_json" not in l402_cols:
+                        db.execute("ALTER TABLE l402_payments ADD COLUMN receipt_json TEXT")
+                    if "settling_at" not in l402_cols:
+                        db.execute("ALTER TABLE l402_payments ADD COLUMN settling_at INTEGER")
                 row = db.execute("SELECT * FROM server_meta WHERE id=1").fetchone()
                 if row is None:
                     self.server_kp = server_kp or KeyPair.generate()
@@ -795,6 +829,181 @@ class ClearingLedger:
                 ),
             )
 
+    def is_l402_settling(self, payment_hash_hex: str) -> bool:
+        """Return True iff payment_hash is currently durably committed in SETTLING state."""
+        if not is_digest(payment_hash_hex):
+            return False
+        with self._transaction(read=True) as db:
+            row = db.execute(
+                "SELECT status FROM l402_payments WHERE payment_hash=?",
+                (payment_hash_hex,),
+            ).fetchone()
+            return row is not None and row["status"] == "SETTLING"
+
+    @staticmethod
+    def _build_l402_result(
+        *,
+        response: dict[str, Any],
+        receipt: dict[str, Any],
+        amount_micro: int,
+        amount_sats: int,
+        payment_rail: str,
+        payment_hash_hex: str,
+        is_hold: bool,
+        settled_preimage_hex: str | None,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "unit": "USD_MICRO",
+            "custody_held_micro": 0,
+            "leaked_micro": 0,
+            "response": response,
+            "receipt": receipt,
+            "amount_micro": amount_micro,
+            "amount_sats": amount_sats,
+            "payment_rail": payment_rail,
+            "payment_hash": payment_hash_hex,
+            "hold_invoice": is_hold,
+            "proof_fragment": receipt["proof_fragment"],
+            "verify_url": receipt["verify_url"],
+            "preimage_hex": settled_preimage_hex if is_hold else None,
+        }
+
+    @staticmethod
+    def _load_settling_l402_row(
+        row: sqlite3.Row,
+        *,
+        payment_hash_hex: str,
+        endpoint: str,
+        tool_name: str,
+        transport: str,
+        payment_rail: str,
+        amount_micro: int,
+        amount_sats: int,
+        is_hold: bool,
+        expected_schema_sha256: str,
+        args_json: bytes,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        if (
+            not is_hold
+            or not bool(row["hold_invoice"])
+            or row["endpoint"] != endpoint
+            or row["tool_name"] != tool_name
+            or row["amount_micro"] != amount_micro
+            or row["amount_sats"] != amount_sats
+            or row["payment_rail"] != payment_rail
+            or row["schema_sha256"] != expected_schema_sha256
+        ):
+            raise SubcentError("E_L402_INVALID", "L402 invoice record mismatch")
+        input_sha256 = row["input_sha256"]
+        output_sha256 = row["output_sha256"]
+        receipt_fragment = row["receipt_fragment"]
+        response_json = row["response_json"]
+        receipt_json = row["receipt_json"]
+        hold_preimage_hex = row["hold_preimage_hex"]
+        if not all(
+            isinstance(v, str) and v
+            for v in (
+                input_sha256,
+                output_sha256,
+                receipt_fragment,
+                response_json,
+                receipt_json,
+                hold_preimage_hex,
+            )
+        ):
+            raise SubcentError("E_L402_INVALID", "Incomplete settling L402 record")
+        if not hmac.compare_digest(input_sha256, _sha(args_json)):
+            raise SubcentError("E_L402_INVALID", "L402 retry arguments do not match settling request")
+        if not verify_l402_preimage_hex(hold_preimage_hex, payment_hash_hex):
+            raise SubcentError("E_L402_INVALID", "Server hold preimage missing or invalid")
+        try:
+            response = _load_stored(response_json)
+            receipt = _load_stored(receipt_json)
+        except (SubcentError, ValueError) as exc:
+            raise SubcentError("E_L402_INVALID", "Corrupted settling L402 payload") from exc
+        if not isinstance(response, dict) or not isinstance(receipt, dict):
+            raise SubcentError("E_L402_INVALID", "Corrupted settling L402 payload")
+        payload = receipt.get("payload")
+        bundle = receipt.get("bundle")
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(bundle, dict)
+            or receipt.get("proof_fragment") != receipt_fragment
+            or not isinstance(receipt.get("verify_url"), str)
+            or not hmac.compare_digest(_sha(strict_jcs_bytes(response, utf16_keys=True)), output_sha256)
+            or payload.get("payment_hash") != payment_hash_hex
+            or payload.get("endpoint") != endpoint
+            or payload.get("tool_name") != tool_name
+            or payload.get("transport") != transport
+            or payload.get("payment_rail") != payment_rail
+            or payload.get("amount_micro") != amount_micro
+            or payload.get("amount_sats") != amount_sats
+            or payload.get("hold_invoice") is not True
+            or payload.get("input_sha256") != input_sha256
+            or payload.get("output_sha256") != output_sha256
+            or payload.get("schema_sha256") != expected_schema_sha256
+        ):
+            raise SubcentError("E_L402_INVALID", "Corrupted settling L402 receipt metadata")
+        return hold_preimage_hex, response, receipt
+
+    def _transition_settling_to_settled(
+        self,
+        *,
+        payment_hash_hex: str,
+        endpoint: str,
+        amount_micro: int,
+        amount_sats: int,
+        payment_rail: str,
+        is_hold: bool,
+        is_benchmark: bool,
+        now: int,
+        settled_preimage_hex: str,
+        response: dict[str, Any],
+        receipt: dict[str, Any],
+    ) -> dict[str, Any]:
+        with self._transaction() as db:
+            cur = db.execute(
+                """UPDATE l402_payments
+                   SET status='SETTLED', hold_preimage_hex=NULL, settled_at=?,
+                       is_benchmark=MAX(is_benchmark, ?)
+                   WHERE payment_hash=? AND status='SETTLING'""",
+                (now, 1 if is_benchmark else 0, payment_hash_hex),
+            )
+            if cur.rowcount != 1:
+                current = db.execute(
+                    "SELECT status FROM l402_payments WHERE payment_hash=?",
+                    (payment_hash_hex,),
+                ).fetchone()
+                _bump(db, "replays_blocked")
+                if current is not None and current["status"] == "CANCELLED":
+                    race_rejected: SubcentError | None = SubcentError(
+                        "E_L402_CANCELLED", "Lightning hold invoice was cancelled"
+                    )
+                else:
+                    race_rejected = SubcentError(
+                        "E_L402_REPLAY", "Lightning payment_hash already redeemed"
+                    )
+            else:
+                race_rejected = None
+                _bump(db, "gross_micro_calls")
+                _bump(db, "gross_volume_micro", amount_micro)
+                _bump(db, "endpoint:" + endpoint)
+                _bump(db, "protocol:l402")
+                _save_latest(db, "call", receipt, now)
+        if race_rejected is not None:
+            raise race_rejected
+        return self._build_l402_result(
+            response=response,
+            receipt=receipt,
+            amount_micro=amount_micro,
+            amount_sats=amount_sats,
+            payment_rail=payment_rail,
+            payment_hash_hex=payment_hash_hex,
+            is_hold=is_hold,
+            settled_preimage_hex=settled_preimage_hex,
+        )
+
     def _cancel_hold_on_fault(
         self, payment_hash_hex: str, backend: LightningBackend, *, now: int
     ) -> bool:
@@ -895,6 +1104,7 @@ class ClearingLedger:
                 raise SubcentError("E_L402_INVALID", "Invalid L402 preimage")
 
         with self._l402_lock(payment_hash_hex):
+            settling_row: sqlite3.Row | None = None
             with self._transaction() as db:
                 row = db.execute(
                     "SELECT * FROM l402_payments WHERE payment_hash=?", (payment_hash_hex,)
@@ -911,6 +1121,9 @@ class ClearingLedger:
                     rejected = SubcentError(
                         "E_L402_CANCELLED", "Lightning hold invoice was cancelled"
                     )
+                elif row["status"] == "SETTLING":
+                    rejected = None
+                    settling_row = row
                 else:
                     rejected = None
                     if (
@@ -928,6 +1141,60 @@ class ClearingLedger:
                     row_expires_at = row["expires_at"]
             if rejected is not None:
                 raise rejected
+
+            if settling_row is not None:
+                # F-HIGH-04 Part 2: Idempotent crash/timeout recovery for an in-flight
+                # SETTLING hold invoice. Never double-execute the tool; reconcile with LND
+                # and finalize SETTLED using the durably cached response and receipt.
+                hold_preimage_hex, cached_response, cached_receipt = self._load_settling_l402_row(
+                    settling_row,
+                    payment_hash_hex=payment_hash_hex,
+                    endpoint=endpoint,
+                    tool_name=tool_name,
+                    transport=transport,
+                    payment_rail=payment_rail,
+                    amount_micro=amount_micro,
+                    amount_sats=amount_sats,
+                    is_hold=is_hold,
+                    expected_schema_sha256=expected_schema_sha256,
+                    args_json=args_json,
+                )
+                status = backend.lookup_invoice(payment_hash_hex, expected_msat=amount_sats * 1000)
+                if status.state == "SETTLED":
+                    pass
+                elif status.state == "ACCEPTED":
+                    if status.coverage_msat != amount_sats * 1000:
+                        raise SubcentError("E_PAYMENT_REQUIRED", "Hold invoice HTLC coverage incomplete")
+                    backend.settle_invoice(hold_preimage_hex, expected_payment_hash_hex=payment_hash_hex)
+                elif status.state == "CANCELLED":
+                    with self._transaction() as db:
+                        db.execute(
+                            """UPDATE l402_payments
+                               SET status='CANCELLED', hold_preimage_hex=NULL,
+                                   receipt_fragment=NULL, response_json=NULL,
+                                   receipt_json=NULL, settled_at=?
+                               WHERE payment_hash=? AND status='SETTLING'""",
+                            (now, payment_hash_hex),
+                        )
+                    raise SubcentError("E_L402_CANCELLED", "Lightning hold invoice was cancelled")
+                elif status.state == "OPEN":
+                    raise SubcentError("E_PAYMENT_REQUIRED", "Lightning hold invoice HTLC not yet accepted")
+                else:
+                    raise SubcentError("E_L402_INVALID", "Unexpected hold invoice state")
+
+                return self._transition_settling_to_settled(
+                    payment_hash_hex=payment_hash_hex,
+                    endpoint=endpoint,
+                    amount_micro=amount_micro,
+                    amount_sats=amount_sats,
+                    payment_rail=payment_rail,
+                    is_hold=is_hold,
+                    is_benchmark=is_benchmark,
+                    now=now,
+                    settled_preimage_hex=hold_preimage_hex,
+                    response=cached_response,
+                    receipt=cached_receipt,
+                )
 
             bolt11_expired_exc: SubcentError | None = None
             parsed_bolt11 = None
@@ -1104,6 +1371,21 @@ class ClearingLedger:
                 schema_hash = enforce_schema_latch(
                     response, strict_json_loads(schema_json), expected_schema_sha256
                 )
+                input_sha256 = _sha(args_json)
+                output_sha256 = _sha(output)
+                public = {
+                    "unit": "USD_MICRO", "custody_held_micro": 0, "leaked_micro": 0,
+                    "endpoint": endpoint, "tool_name": tool_name, "rail": "l402",
+                    "protocol": "l402", "transport": transport, "payment_rail": payment_rail,
+                    "payment_hash": payment_hash_hex, "amount_micro": amount_micro,
+                    "amount_sats": amount_sats, "hold_invoice": is_hold,
+                    "input_sha256": input_sha256, "output_sha256": output_sha256,
+                    "schema_sha256": schema_hash, "created_at": now,
+                }
+                receipt = build_receipt(L402_RECEIPT_SCHEMA, public, self.server_kp)
+                fragment = receipt["proof_fragment"]
+                response_json = output.decode("utf-8")
+                receipt_json = _json(receipt)
             except SubcentError as exc:
                 if exc.code == "E_SSRF_BLOCKED":
                     self.record_ssrf_block()
@@ -1120,57 +1402,104 @@ class ClearingLedger:
                             pass
                 raise exc
 
-            settled_preimage_hex = hold_preimage_hex if hold_needs_settle else preimage_hex
             if hold_needs_settle:
+                # F-HIGH-04 Part 2: Persist durable SETTLING state (with cached response &
+                # receipt metadata) in SQLite BEFORE calling backend.settle_invoice().
+                with self._transaction() as db:
+                    cur = db.execute(
+                        """UPDATE l402_payments
+                           SET status='SETTLING', input_sha256=?, output_sha256=?,
+                               receipt_fragment=?, response_json=?, receipt_json=?,
+                               settling_at=?, is_benchmark=MAX(is_benchmark, ?)
+                           WHERE payment_hash=? AND status='PENDING'""",
+                        (
+                            input_sha256,
+                            output_sha256,
+                            fragment,
+                            response_json,
+                            receipt_json,
+                            now,
+                            1 if is_benchmark else 0,
+                            payment_hash_hex,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        current = db.execute(
+                            "SELECT status FROM l402_payments WHERE payment_hash=?",
+                            (payment_hash_hex,),
+                        ).fetchone()
+                        _bump(db, "replays_blocked")
+                        if current is not None and current["status"] == "CANCELLED":
+                            race_rejected: SubcentError | None = SubcentError(
+                                "E_L402_CANCELLED", "Lightning hold invoice was cancelled"
+                            )
+                        else:
+                            race_rejected = SubcentError(
+                                "E_L402_REPLAY", "Lightning payment_hash already redeemed"
+                            )
+                    else:
+                        race_rejected = None
+                if race_rejected is not None:
+                    raise race_rejected
+
                 backend.settle_invoice(hold_preimage_hex, expected_payment_hash_hex=payment_hash_hex)
 
+                return self._transition_settling_to_settled(
+                    payment_hash_hex=payment_hash_hex,
+                    endpoint=endpoint,
+                    amount_micro=amount_micro,
+                    amount_sats=amount_sats,
+                    payment_rail=payment_rail,
+                    is_hold=is_hold,
+                    is_benchmark=is_benchmark,
+                    now=now,
+                    settled_preimage_hex=hold_preimage_hex,
+                    response=response,
+                    receipt=receipt,
+                )
+
             with self._transaction() as db:
-                current = db.execute(
-                    "SELECT status FROM l402_payments WHERE payment_hash=?", (payment_hash_hex,)
-                ).fetchone()
-                if current is None or current["status"] != "PENDING":
+                cur = db.execute(
+                    """UPDATE l402_payments
+                       SET status='SETTLED', hold_preimage_hex=NULL, input_sha256=?,
+                           output_sha256=?, receipt_fragment=?, response_json=?, receipt_json=?,
+                           settled_at=?, is_benchmark=MAX(is_benchmark, ?)
+                       WHERE payment_hash=? AND status='PENDING'""",
+                    (
+                        input_sha256,
+                        output_sha256,
+                        fragment,
+                        response_json,
+                        receipt_json,
+                        now,
+                        1 if is_benchmark else 0,
+                        payment_hash_hex,
+                    ),
+                )
+                if cur.rowcount != 1:
                     _bump(db, "replays_blocked")
-                    race_rejected: SubcentError | None = SubcentError(
+                    race_rejected = SubcentError(
                         "E_L402_REPLAY", "Lightning payment_hash already redeemed"
                     )
                 else:
                     race_rejected = None
-                    public = {
-                        "unit": "USD_MICRO", "custody_held_micro": 0, "leaked_micro": 0,
-                        "endpoint": endpoint, "tool_name": tool_name, "rail": "l402",
-                        "protocol": "l402", "transport": transport, "payment_rail": payment_rail,
-                        "payment_hash": payment_hash_hex, "amount_micro": amount_micro,
-                        "amount_sats": amount_sats, "hold_invoice": is_hold,
-                        "input_sha256": _sha(args_json), "output_sha256": _sha(output),
-                        "schema_sha256": schema_hash, "created_at": now,
-                    }
-                    receipt = build_receipt(L402_RECEIPT_SCHEMA, public, self.server_kp)
-                    fragment = receipt["proof_fragment"]
-                    db.execute(
-                        """UPDATE l402_payments
-                           SET status='SETTLED', hold_preimage_hex=NULL, input_sha256=?,
-                               output_sha256=?, receipt_fragment=?, settled_at=?,
-                               is_benchmark=MAX(is_benchmark, ?)
-                           WHERE payment_hash=?""",
-                        (public["input_sha256"], public["output_sha256"], fragment, now,
-                         1 if is_benchmark else 0, payment_hash_hex),
-                    )
                     _bump(db, "gross_micro_calls")
                     _bump(db, "gross_volume_micro", amount_micro)
                     _bump(db, "endpoint:" + endpoint)
                     _bump(db, "protocol:l402")
                     _save_latest(db, "call", receipt, now)
-                    result = {
-                        "ok": True, "unit": "USD_MICRO", "custody_held_micro": 0, "leaked_micro": 0,
-                        "response": response, "receipt": receipt, "amount_micro": amount_micro,
-                        "amount_sats": amount_sats, "payment_rail": payment_rail,
-                        "payment_hash": payment_hash_hex, "hold_invoice": is_hold,
-                        "proof_fragment": fragment, "verify_url": receipt["verify_url"],
-                        "preimage_hex": settled_preimage_hex if is_hold else None,
-                    }
             if race_rejected is not None:
                 raise race_rejected
-            return result
+            return self._build_l402_result(
+                response=response,
+                receipt=receipt,
+                amount_micro=amount_micro,
+                amount_sats=amount_sats,
+                payment_rail=payment_rail,
+                payment_hash_hex=payment_hash_hex,
+                is_hold=is_hold,
+                settled_preimage_hex=preimage_hex,
+            )
 
     def record_ssrf_block(self):
         with self._transaction() as db:

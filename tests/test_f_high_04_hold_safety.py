@@ -1,5 +1,8 @@
-"""F-HIGH-04 Part 1: Preserve HTLC expiry_height and enforce CLTV H_force & remaining-time safety margin."""
+"""F-HIGH-04 Parts 1 & 2: HTLC CLTV H_force / margin safety and durable SETTLING DB-commit-before-settle."""
 
+import hashlib
+import json
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -859,3 +862,970 @@ def test_standard_non_hold_l402_unaffected_by_hold_cltv_and_margin_checks():
         assert res["ok"] is True
         assert res["custody_held_micro"] == 0
         assert res["leaked_micro"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. F-HIGH-04 Part 2: Durable SETTLING state & DB-commit-before-settle ordering
+# ---------------------------------------------------------------------------
+
+
+def test_db_commits_durable_settling_state_before_backend_settle_invoice(tmp_path):
+    """Independent SQLite reader MUST observe durable SETTLING + cached payload BEFORE settle_invoice runs."""
+    db_path = tmp_path / "l402_settling_order.db"
+    lnd_state = RealisticLndState(block_height=870_000)
+    observed_during_settle: dict[str, object] = {}
+
+    with realistic_lnd_server(lnd_state) as base_url:
+        backend = LndLightningBackend(
+            rest_url=base_url,
+            macaroon_hex=lnd_state.mac_hex,
+            hold_invoice=True,
+        )
+        orig_settle = backend.settle_invoice
+
+        def spy_settle(preimage_hex: str, *, expected_payment_hash_hex: str) -> None:
+            # Verify via a brand-new independent SQLite connection BEFORE LND settles!
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            try:
+                row = conn.execute(
+                    "SELECT * FROM l402_payments WHERE payment_hash=?",
+                    (expected_payment_hash_hex,),
+                ).fetchone()
+                observed_during_settle["row"] = dict(row) if row is not None else None
+                counters = dict(conn.execute("SELECT name, value FROM counters").fetchall())
+                observed_during_settle["counters"] = counters
+            finally:
+                conn.close()
+            observed_during_settle["lnd_state_before"] = lnd_state.invoices[expected_payment_hash_hex]["state"]
+            orig_settle(preimage_hex, expected_payment_hash_hex=expected_payment_hash_hex)
+            observed_during_settle["lnd_state_after"] = lnd_state.invoices[expected_payment_hash_hex]["state"]
+
+        backend.settle_invoice = spy_settle  # type: ignore[method-assign]
+
+        with ClearingLedger(db_path) as ledger:
+            inv, _, mac_payload = _register_and_mint(
+                ledger, backend, AUDIT, now_sec=int(time.time()), expiry_sec=600, amount_sats=8
+            )
+            real_now = int(lnd_state.invoices[inv.payment_hash_hex]["created_at"])
+            lnd_state.accept_single_htlc(inv.payment_hash_hex, amt_msat=8000, expiry_height=870_200)
+            exec_count = [0]
+
+            def run_audit(a):
+                exec_count[0] += 1
+                return AUDIT.execute(a, server_kp=ledger.server_kp)
+
+            result = ledger.execute_l402_call(
+                macaroon_payload=mac_payload,
+                preimage_hex="hold",
+                backend=backend,
+                execute=run_audit,
+                endpoint=AUDIT.path,
+                tool_name=AUDIT.name,
+                transport="http",
+                args=ARGS["audit_diff"],
+                schema=AUDIT.output_schema,
+                now_sec=real_now + 5,
+            )
+
+            # Assertions on what was ALREADY durably committed on disk before LND settle ran:
+            snap = observed_during_settle["row"]
+            assert isinstance(snap, dict)
+            assert snap["status"] == "SETTLING"
+            assert snap["hold_preimage_hex"] == inv.preimage_hex
+            assert snap["settling_at"] == real_now + 5
+            assert snap["settled_at"] is None
+            assert snap["receipt_fragment"] == result["proof_fragment"]
+            assert json.loads(snap["response_json"]) == result["response"]
+            assert json.loads(snap["receipt_json"]) == result["receipt"]
+            assert observed_during_settle["counters"].get("gross_micro_calls", 0) == 0
+            assert observed_during_settle["lnd_state_before"] == "ACCEPTED"
+            assert observed_during_settle["lnd_state_after"] == "SETTLED"
+
+            # After LND acknowledges, row transitioned to SETTLED with hold_preimage_hex cleared:
+            final_row = ledger._db.execute(
+                "SELECT status, hold_preimage_hex, settling_at, settled_at FROM l402_payments WHERE payment_hash=?",
+                (inv.payment_hash_hex,),
+            ).fetchone()
+            assert final_row["status"] == "SETTLED"
+            assert final_row["hold_preimage_hex"] is None
+            assert final_row["settling_at"] == real_now + 5
+            assert final_row["settled_at"] == real_now + 5
+            assert exec_count[0] == 1
+            assert result["preimage_hex"] == inv.preimage_hex
+            stats = ledger.get_stats()
+            assert stats["gross_micro_calls"] == 1
+            assert stats["sats_settled_mainnet"] == 8
+            assert stats["custody_held_micro"] == 0
+            assert stats["leaked_micro"] == 0
+
+
+def test_crash_after_lnd_settle_before_db_commit_recovers_idempotently_across_restart(tmp_path):
+    """Split-brain crash: LND settled the hold invoice, server crashed before TX2; restart recovers cleanly."""
+    db_path = tmp_path / "l402_crash_after_settle.db"
+    lnd_state = RealisticLndState(block_height=870_000)
+
+    with realistic_lnd_server(lnd_state) as base_url:
+        backend = LndLightningBackend(
+            rest_url=base_url,
+            macaroon_hex=lnd_state.mac_hex,
+            hold_invoice=True,
+        )
+        exec_count = [0]
+
+        # Instance 1: commits SETTLING, settles on LND, then crashes BEFORE transitioning to SETTLED.
+        with ClearingLedger(db_path) as ledger1:
+            inv, mac, mac_payload = _register_and_mint(
+                ledger1, backend, AUDIT, now_sec=int(time.time()), expiry_sec=600, amount_sats=8
+            )
+            real_now = int(lnd_state.invoices[inv.payment_hash_hex]["created_at"])
+            lnd_state.accept_single_htlc(inv.payment_hash_hex, amt_msat=8000, expiry_height=870_200)
+            server_pub = ledger1.server_pubkey_hex
+
+            def run_audit(a):
+                exec_count[0] += 1
+                return AUDIT.execute(a, server_kp=ledger1.server_kp)
+
+            with patch.object(
+                ledger1,
+                "_transition_settling_to_settled",
+                side_effect=RuntimeError("simulated SIGKILL after LND settle before SQLite commit"),
+            ):
+                with pytest.raises(RuntimeError, match="simulated SIGKILL"):
+                    ledger1.execute_l402_call(
+                        macaroon_payload=mac_payload,
+                        preimage_hex="hold",
+                        backend=backend,
+                        execute=run_audit,
+                        endpoint=AUDIT.path,
+                        tool_name=AUDIT.name,
+                        transport="http",
+                        args=ARGS["audit_diff"],
+                        schema=AUDIT.output_schema,
+                        now_sec=real_now + 5,
+                    )
+
+            assert exec_count[0] == 1
+            assert lnd_state.invoices[inv.payment_hash_hex]["state"] == "SETTLED"
+            assert lnd_state.settle_calls == 1
+            assert lnd_state.sats_settled == 8
+            row_after_crash = ledger1._db.execute(
+                "SELECT status, hold_preimage_hex, receipt_fragment, settled_at FROM l402_payments WHERE payment_hash=?",
+                (inv.payment_hash_hex,),
+            ).fetchone()
+            assert row_after_crash["status"] == "SETTLING"
+            assert row_after_crash["hold_preimage_hex"] == inv.preimage_hex
+            assert row_after_crash["settled_at"] is None
+            committed_fragment = row_after_crash["receipt_fragment"]
+            assert ledger1.get_stats()["gross_micro_calls"] == 0
+
+        # Instance 2: fresh ClearingLedger opening the same on-disk SQLite DB after restart.
+        with ClearingLedger(db_path) as ledger2:
+            assert ledger2.server_pubkey_hex == server_pub
+            assert ledger2.is_l402_settling(inv.payment_hash_hex) is True
+
+            def must_not_rerun(_args):
+                exec_count[0] += 1
+                raise AssertionError("execute() must NEVER run a second time during SETTLING recovery")
+
+            recovered = ledger2.execute_l402_call(
+                macaroon_payload=mac_payload,
+                preimage_hex="hold",
+                backend=backend,
+                execute=must_not_rerun,
+                endpoint=AUDIT.path,
+                tool_name=AUDIT.name,
+                transport="http",
+                args=ARGS["audit_diff"],
+                schema=AUDIT.output_schema,
+                now_sec=real_now + 20,
+            )
+
+            assert recovered["ok"] is True
+            assert recovered["proof_fragment"] == committed_fragment
+            assert recovered["preimage_hex"] == inv.preimage_hex
+            assert recovered["custody_held_micro"] == 0
+            assert recovered["leaked_micro"] == 0
+            assert exec_count[0] == 1
+            # LND already settled; recovery MUST NOT issue a redundant settle_invoice RPC.
+            assert lnd_state.settle_calls == 1
+            assert lnd_state.sats_settled == 8
+
+            verified = verify_receipt_offline(
+                recovered["verify_url"], expected_server_pubkey_hex=server_pub
+            )
+            assert verified["ok"] is True
+            assert verified["payload"]["payment_hash"] == inv.payment_hash_hex
+            assert verified["payload"]["created_at"] == real_now + 5
+
+            final_row = ledger2._db.execute(
+                "SELECT status, hold_preimage_hex, settled_at FROM l402_payments WHERE payment_hash=?",
+                (inv.payment_hash_hex,),
+            ).fetchone()
+            assert final_row["status"] == "SETTLED"
+            assert final_row["hold_preimage_hex"] is None
+            assert final_row["settled_at"] == real_now + 20
+            assert ledger2.is_l402_settling(inv.payment_hash_hex) is False
+
+            stats = ledger2.get_stats()
+            assert stats["gross_micro_calls"] == 1
+            assert stats["gross_volume_micro"] == AUDIT.price_micro_usd
+            assert stats["sats_settled_mainnet"] == 8
+            assert stats["replays_blocked"] == 0
+            assert stats["custody_held_micro"] == 0
+            assert stats["leaked_micro"] == 0
+
+            # A third call after recovery completed is rejected as a replay.
+            with pytest.raises(SubcentError) as exc_info:
+                ledger2.execute_l402_call(
+                    macaroon_payload=mac_payload,
+                    preimage_hex="hold",
+                    backend=backend,
+                    execute=must_not_rerun,
+                    endpoint=AUDIT.path,
+                    tool_name=AUDIT.name,
+                    transport="http",
+                    args=ARGS["audit_diff"],
+                    schema=AUDIT.output_schema,
+                    now_sec=real_now + 25,
+                )
+            assert exc_info.value.code == "E_L402_REPLAY"
+            assert ledger2.get_stats()["replays_blocked"] == 1
+            assert exec_count[0] == 1
+
+
+def test_http_e2e_settle_timeout_after_lnd_apply_recovers_with_hold_and_preimage_retries():
+    """HTTP E2E: settle RPC times out AFTER LND already claimed sats -> :hold retry recovers 200 (not 401)."""
+    lnd_state = RealisticLndState(block_height=870_000)
+    with realistic_lnd_server(lnd_state) as base_url:
+        backend = LndLightningBackend(
+            rest_url=base_url,
+            macaroon_hex=lnd_state.mac_hex,
+            hold_invoice=True,
+        )
+        orig_settle = backend.settle_invoice
+        drop_next = [True]
+
+        def drop_after_lnd_settle(preimage_hex: str, *, expected_payment_hash_hex: str) -> None:
+            orig_settle(preimage_hex, expected_payment_hash_hex=expected_payment_hash_hex)
+            if drop_next[0]:
+                drop_next[0] = False
+                raise SubcentError("E_LN_UNAVAILABLE", "Simulated timeout after LND settled")
+
+        backend.settle_invoice = drop_after_lnd_settle  # type: ignore[method-assign]
+        exec_count = [0]
+
+        def counted_extract(a, **kw):
+            exec_count[0] += 1
+            return EXTRACT.execute(a, **kw)
+
+        with ClearingLedger(":memory:") as ledger:
+            app = SubcentServerApp(ledger, ln_backend=backend, **HOOKS)
+            app.routes = {**app.routes, EXTRACT.path: (replace(EXTRACT, execute=counted_extract), "")}
+            with serving(create_http_server(app, port=0)) as server:
+                # Case 1: Retry using `:hold` after LND settled & RPC timed out
+                st_ch, h_ch, _ = raw_request(server, EXTRACT.path, ARGS["extract"], {"X-Valun-Rail": "l402"})
+                assert st_ch == 402
+                mac1, _ = parse_l402_www_auth(h_ch["WWW-Authenticate"])
+                ph1 = h_ch["X-Valun-Payment-Hash"]
+                lnd_state.accept_single_htlc(ph1, amt_msat=3000, expiry_height=870_200)
+
+                st_drop, h_drop, body_drop = raw_request(
+                    server, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac1}:hold"}
+                )
+                assert st_drop == 503
+                assert body_drop["error_code"] == "E_LN_UNAVAILABLE"
+                assert "X-Valun-Proof" not in h_drop
+                assert "X-Valun-Hold-Cancelled" not in h_drop
+                assert exec_count[0] == 1
+                assert lnd_state.invoices[ph1]["state"] == "SETTLED"
+                assert lnd_state.settle_calls == 1
+                assert ledger.is_l402_settling(ph1) is True
+                assert ledger.get_stats()["gross_micro_calls"] == 0
+
+                # Retry with `:hold` recovers exact cached delivery without re-executing!
+                st_ok, h_ok, body_ok = raw_request(
+                    server, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac1}:hold"}
+                )
+                assert st_ok == 200
+                assert exec_count[0] == 1
+                assert lnd_state.settle_calls == 1
+                assert h_ok["X-Valun-Payment-Hash"] == ph1
+                assert len(h_ok["X-Valun-Preimage"]) == 64
+                assert hashlib.sha256(bytes.fromhex(h_ok["X-Valun-Preimage"])).hexdigest() == ph1
+                assert body_ok["schema_sha256"] == EXTRACT.schema_sha256
+                proof1 = verify_receipt_offline(
+                    h_ok["X-Valun-Verify-Url"], expected_server_pubkey_hex=ledger.server_pubkey_hex
+                )
+                assert proof1["ok"] is True
+                assert proof1["payload"]["payment_hash"] == ph1
+                assert proof1["payload"]["custody_held_micro"] == 0
+                assert proof1["payload"]["leaked_micro"] == 0
+
+                # Third call is rejected as 409 E_L402_REPLAY
+                st_rep, _, body_rep = raw_request(
+                    server, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac1}:hold"}
+                )
+                assert st_rep == 409 and body_rep["error_code"] == "E_L402_REPLAY"
+
+                # Case 2: Retry using the valid preimage learned from caller's wallet also recovers cleanly!
+                drop_next[0] = True
+                st_ch2, h_ch2, _ = raw_request(server, EXTRACT.path, ARGS["extract"], {"X-Valun-Rail": "l402"})
+                assert st_ch2 == 402
+                mac2, _ = parse_l402_www_auth(h_ch2["WWW-Authenticate"])
+                ph2 = h_ch2["X-Valun-Payment-Hash"]
+                lnd_state.accept_single_htlc(ph2, amt_msat=3000, expiry_height=870_200)
+
+                st_drop2, _, _ = raw_request(
+                    server, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac2}:hold"}
+                )
+                assert st_drop2 == 503
+                assert exec_count[0] == 2
+                preimage2 = ledger._db.execute(
+                    "SELECT hold_preimage_hex FROM l402_payments WHERE payment_hash=?", (ph2,)
+                ).fetchone()["hold_preimage_hex"]
+
+                st_ok2, h_ok2, _ = raw_request(
+                    server, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac2}:{preimage2}"}
+                )
+                assert st_ok2 == 200
+                assert exec_count[0] == 2
+                assert h_ok2["X-Valun-Preimage"] == preimage2
+                assert ledger.get_stats()["gross_micro_calls"] == 2
+                assert ledger.get_stats()["sats_settled_mainnet"] == 6
+                assert ledger.get_stats()["replays_blocked"] == 1
+                assert len(ledger._l402_locks) == 0
+
+
+def test_settle_failure_before_lnd_apply_and_crash_before_settle_both_resume_without_rerun(tmp_path):
+    """If settle fails transiently BEFORE reaching LND (or server crashes before settle), retry settles once."""
+    db_path = tmp_path / "l402_crash_before_settle.db"
+    lnd_state = RealisticLndState(block_height=870_000)
+
+    with realistic_lnd_server(lnd_state) as base_url:
+        backend = LndLightningBackend(
+            rest_url=base_url,
+            macaroon_hex=lnd_state.mac_hex,
+            hold_invoice=True,
+        )
+        orig_settle = backend.settle_invoice
+        fail_before_apply = [2]  # Fail twice BEFORE calling LND, then succeed on 3rd attempt
+
+        def flaky_settle(preimage_hex: str, *, expected_payment_hash_hex: str) -> None:
+            if fail_before_apply[0] > 0:
+                fail_before_apply[0] -= 1
+                raise SubcentError("E_LN_UNAVAILABLE", "Transient network drop before reaching LND")
+            orig_settle(preimage_hex, expected_payment_hash_hex=expected_payment_hash_hex)
+
+        backend.settle_invoice = flaky_settle  # type: ignore[method-assign]
+        exec_count = [0]
+
+        with ClearingLedger(db_path) as ledger1:
+            inv, _, mac_payload = _register_and_mint(
+                ledger1, backend, EXTRACT, now_sec=int(time.time()), expiry_sec=600, amount_sats=3
+            )
+            real_now = int(lnd_state.invoices[inv.payment_hash_hex]["created_at"])
+            lnd_state.accept_single_htlc(inv.payment_hash_hex, amt_msat=3000, expiry_height=870_200)
+
+            def run_extract(a):
+                exec_count[0] += 1
+                return EXTRACT.execute(
+                    a, resolver=HOOKS["resolver"], connect_fn=HOOKS["connect_fn"]
+                )
+
+            # Attempt 1: tool runs once, SQLite commits SETTLING, settle fails BEFORE reaching LND
+            with pytest.raises(SubcentError) as exc1:
+                ledger1.execute_l402_call(
+                    macaroon_payload=mac_payload,
+                    preimage_hex="hold",
+                    backend=backend,
+                    execute=run_extract,
+                    endpoint=EXTRACT.path,
+                    tool_name=EXTRACT.name,
+                    transport="http",
+                    args=ARGS["extract"],
+                    schema=EXTRACT.output_schema,
+                    now_sec=real_now + 5,
+                )
+            assert exc1.value.code == "E_LN_UNAVAILABLE"
+            assert exec_count[0] == 1
+            assert lnd_state.settle_calls == 0
+            assert lnd_state.invoices[inv.payment_hash_hex]["state"] == "ACCEPTED"
+            assert ledger1.is_l402_settling(inv.payment_hash_hex) is True
+
+        # Simulate process restart with fresh ClearingLedger on same DB file!
+        with ClearingLedger(db_path) as ledger2:
+            def must_not_rerun(_a):
+                exec_count[0] += 1
+                raise AssertionError("must not double-execute tool on retry")
+
+            # Attempt 2: still fails transiently before reaching LND; DB remains SETTLING
+            with pytest.raises(SubcentError) as exc2:
+                ledger2.execute_l402_call(
+                    macaroon_payload=mac_payload,
+                    preimage_hex="hold",
+                    backend=backend,
+                    execute=must_not_rerun,
+                    endpoint=EXTRACT.path,
+                    tool_name=EXTRACT.name,
+                    transport="http",
+                    args=ARGS["extract"],
+                    schema=EXTRACT.output_schema,
+                    now_sec=real_now + 10,
+                )
+            assert exc2.value.code == "E_LN_UNAVAILABLE"
+            assert exec_count[0] == 1
+            assert lnd_state.settle_calls == 0
+            assert ledger2.is_l402_settling(inv.payment_hash_hex) is True
+
+            # Attempt 3: LND reachable -> settles ACCEPTED HTLC once, transitions to SETTLED!
+            res = ledger2.execute_l402_call(
+                macaroon_payload=mac_payload,
+                preimage_hex="hold",
+                backend=backend,
+                execute=must_not_rerun,
+                endpoint=EXTRACT.path,
+                tool_name=EXTRACT.name,
+                transport="http",
+                args=ARGS["extract"],
+                schema=EXTRACT.output_schema,
+                now_sec=real_now + 15,
+            )
+            assert res["ok"] is True
+            assert exec_count[0] == 1
+            assert lnd_state.settle_calls == 1
+            assert lnd_state.sats_settled == 3
+            assert lnd_state.invoices[inv.payment_hash_hex]["state"] == "SETTLED"
+            assert ledger2.is_l402_settling(inv.payment_hash_hex) is False
+            stats = ledger2.get_stats()
+            assert stats["gross_micro_calls"] == 1
+            assert stats["sats_settled_mainnet"] == 3
+            assert stats["custody_held_micro"] == 0
+            assert stats["leaked_micro"] == 0
+
+
+def test_post_expiry_settling_recovery_over_http_and_mcp_never_pruned_and_pending_still_rejected(tmp_path):
+    """After invoice/macaroon expires, SETTLING rows are NOT pruned and still recover over HTTP & MCP."""
+    db_path = tmp_path / "l402_post_expiry_settling.db"
+    lnd_state = RealisticLndState(block_height=870_000)
+
+    with realistic_lnd_server(lnd_state) as base_url:
+        backend = LndLightningBackend(
+            rest_url=base_url,
+            macaroon_hex=lnd_state.mac_hex,
+            hold_invoice=True,
+        )
+        orig_settle = backend.settle_invoice
+        drop_after = [True]
+
+        def settle_then_timeout(preimage_hex: str, *, expected_payment_hash_hex: str) -> None:
+            orig_settle(preimage_hex, expected_payment_hash_hex=expected_payment_hash_hex)
+            if drop_after[0]:
+                raise TimeoutError("simulated socket timeout after LND settled")
+
+        backend.settle_invoice = settle_then_timeout  # type: ignore[method-assign]
+        exec_count = [0]
+
+        def counted_extract(a, **kw):
+            exec_count[0] += 1
+            return EXTRACT.execute(a, **kw)
+
+        with ClearingLedger(db_path) as ledger1:
+            app1 = SubcentServerApp(ledger1, ln_backend=backend, **HOOKS)
+            app1.routes = {**app1.routes, EXTRACT.path: (replace(EXTRACT, execute=counted_extract), "")}
+            app1.tools = {**app1.tools, EXTRACT.name: replace(EXTRACT, execute=counted_extract)}
+            with serving(create_http_server(app1, port=0)) as srv1:
+                # 1. HTTP hold call enters SETTLING, LND settles, then times out
+                st1, h1, _ = raw_request(srv1, EXTRACT.path, ARGS["extract"], {"X-Valun-Rail": "l402"})
+                assert st1 == 402
+                mac_http, _ = parse_l402_www_auth(h1["WWW-Authenticate"])
+                ph_http = h1["X-Valun-Payment-Hash"]
+                lnd_state.accept_single_htlc(ph_http, amt_msat=3000, expiry_height=870_200)
+                st_to1, _, _ = raw_request(
+                    srv1, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac_http}:hold"}
+                )
+                assert st_to1 == 408
+                assert ledger1.is_l402_settling(ph_http) is True
+
+                # 2. MCP hold call enters SETTLING, LND settles, then times out
+                mcp_body = rpc("tools/call", name=EXTRACT.name, arguments=ARGS["extract"])
+                st2, h2, _ = raw_request(
+                    srv1, "/mcp", mcp_body, {"MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "X-Valun-Rail": "l402"}
+                )
+                assert st2 == 402
+                mac_mcp, _ = parse_l402_www_auth(h2["WWW-Authenticate"])
+                ph_mcp = h2["X-Valun-Payment-Hash"]
+                lnd_state.accept_single_htlc(ph_mcp, amt_msat=3000, expiry_height=870_200)
+                st_to2, _, _ = raw_request(
+                    srv1,
+                    "/mcp",
+                    mcp_body,
+                    {"MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Authorization": f"L402 {mac_mcp}:hold"},
+                )
+                assert st_to2 == 408
+                assert ledger1.is_l402_settling(ph_mcp) is True
+
+                # 3. Unpaid PENDING hold invoice (must still be pruned & rejected past expiry!)
+                st3, h3, _ = raw_request(srv1, EXTRACT.path, ARGS["extract"], {"X-Valun-Rail": "l402"})
+                assert st3 == 402
+                mac_pending, _ = parse_l402_www_auth(h3["WWW-Authenticate"])
+                ph_pending = h3["X-Valun-Payment-Hash"]
+
+            assert exec_count[0] == 2
+            max_exp = max(
+                lnd_state.invoices[ph]["created_at"] + lnd_state.invoices[ph]["expiry"]
+                for ph in (ph_http, ph_mcp, ph_pending)
+            )
+            past_expiry = max_exp + 120
+
+        # Restart with fresh ClearingLedger AFTER expiry!
+        drop_after[0] = False
+        past_expiry_ns = past_expiry * 1_000_000_000
+        with ClearingLedger(db_path) as ledger2:
+            # Pruning expired PENDING rows MUST delete ph_pending but NEVER delete SETTLING rows!
+            pruned = ledger2.prune_expired_l402_pending(now_sec=past_expiry)
+            assert pruned == 1
+            assert ledger2.is_l402_settling(ph_http) is True
+            assert ledger2.is_l402_settling(ph_mcp) is True
+
+            def must_not_rerun(_a, **_kw):
+                exec_count[0] += 1
+                raise AssertionError("must not re-execute tool on post-expiry SETTLING recovery")
+
+            app2 = SubcentServerApp(ledger2, ln_backend=backend, **HOOKS)
+            app2.routes = {**app2.routes, EXTRACT.path: (replace(EXTRACT, execute=must_not_rerun), "")}
+            app2.tools = {**app2.tools, EXTRACT.name: replace(EXTRACT, execute=must_not_rerun)}
+            with serving(create_http_server(app2, port=0)) as srv2:
+                with (
+                    patch("server.lightning_rail.time.time_ns", return_value=past_expiry_ns),
+                    patch("server.ledger.time.time_ns", return_value=past_expiry_ns),
+                ):
+                    # HTTP recovery succeeds past expiry!
+                    st_http, h_http, body_http = raw_request(
+                        srv2, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac_http}:hold"}
+                    )
+                    assert st_http == 200
+                    assert body_http["schema_sha256"] == EXTRACT.schema_sha256
+                    assert verify_receipt_offline(
+                        h_http["X-Valun-Verify-Url"], expected_server_pubkey_hex=ledger2.server_pubkey_hex
+                    )["ok"] is True
+
+                    # MCP recovery succeeds past expiry!
+                    st_mcp, h_mcp, body_mcp = raw_request(
+                        srv2,
+                        "/mcp",
+                        mcp_body,
+                        {"MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Authorization": f"L402 {mac_mcp}:hold"},
+                    )
+                    assert st_mcp == 200
+                    assert body_mcp["result"]["isError"] is False
+                    assert verify_receipt_offline(
+                        h_mcp["X-Valun-Verify-Url"], expected_server_pubkey_hex=ledger2.server_pubkey_hex
+                    )["ok"] is True
+
+                    # Expired PENDING macaroon is STILL strictly rejected with 401!
+                    st_pend, _, body_pend = raw_request(
+                        srv2, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac_pending}:hold"}
+                    )
+                    assert st_pend == 401 and body_pend["error_code"] == "E_L402_INVALID"
+
+                    # Already-recovered (now SETTLED) expired macaroon is rejected, never delivered twice!
+                    st_again, _, body_again = raw_request(
+                        srv2, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac_http}:hold"}
+                    )
+                    assert st_again == 401 and body_again["error_code"] == "E_L402_INVALID"
+
+            assert exec_count[0] == 2
+            stats = ledger2.get_stats()
+            assert stats["gross_micro_calls"] == 2
+            assert stats["sats_settled_mainnet"] == 6
+            assert stats["custody_held_micro"] == 0
+            assert stats["leaked_micro"] == 0
+
+
+def test_settling_reconciles_cancelled_open_and_incomplete_coverage_on_lnd():
+    """If LND canceled or reverted HTLC while in SETTLING, never settle or emit an unpaid receipt."""
+    # Case 1: LND canceled HTLC after SETTLING commit -> retry transitions SETTLING -> CANCELLED
+    lnd_state = RealisticLndState(block_height=870_000)
+    with realistic_lnd_server(lnd_state) as base_url:
+        backend = LndLightningBackend(
+            rest_url=base_url,
+            macaroon_hex=lnd_state.mac_hex,
+            hold_invoice=True,
+        )
+        orig_settle = backend.settle_invoice
+        expire_on_settle = [True]
+
+        def settle_after_lnd_canceled(preimage_hex: str, *, expected_payment_hash_hex: str) -> None:
+            if expire_on_settle[0]:
+                expire_on_settle[0] = False
+                # Simulate HTLC expiring/cancelling on LND right before settle arrived
+                lnd_state.invoices[expected_payment_hash_hex]["state"] = "CANCELED"
+                for h in lnd_state.invoices[expected_payment_hash_hex]["htlcs"]:
+                    h["state"] = "CANCELED"
+            orig_settle(preimage_hex, expected_payment_hash_hex=expected_payment_hash_hex)
+
+        backend.settle_invoice = settle_after_lnd_canceled  # type: ignore[method-assign]
+        exec_count = [0]
+
+        with ClearingLedger(":memory:") as ledger:
+            inv, _, mac_payload = _register_and_mint(
+                ledger, backend, AUDIT, now_sec=int(time.time()), expiry_sec=600, amount_sats=8
+            )
+            real_now = int(lnd_state.invoices[inv.payment_hash_hex]["created_at"])
+            lnd_state.accept_single_htlc(inv.payment_hash_hex, amt_msat=8000, expiry_height=870_200)
+
+            def run_audit(a):
+                exec_count[0] += 1
+                return AUDIT.execute(a, server_kp=ledger.server_kp)
+
+            # First attempt: SETTLING persisted, then LND rejects settle because CANCELED -> E_LN_UNAVAILABLE
+            with pytest.raises(SubcentError) as exc1:
+                ledger.execute_l402_call(
+                    macaroon_payload=mac_payload,
+                    preimage_hex="hold",
+                    backend=backend,
+                    execute=run_audit,
+                    endpoint=AUDIT.path,
+                    tool_name=AUDIT.name,
+                    transport="http",
+                    args=ARGS["audit_diff"],
+                    schema=AUDIT.output_schema,
+                    now_sec=real_now + 5,
+                )
+            assert exc1.value.code == "E_LN_UNAVAILABLE"
+            assert ledger.is_l402_settling(inv.payment_hash_hex) is True
+
+            # Retry reconciles with LND CANCELED -> marks CANCELLED, clears cached payload, 0 sats billed
+            with pytest.raises(SubcentError) as exc2:
+                ledger.execute_l402_call(
+                    macaroon_payload=mac_payload,
+                    preimage_hex="hold",
+                    backend=backend,
+                    execute=Mock(side_effect=AssertionError("must not re-execute")),
+                    endpoint=AUDIT.path,
+                    tool_name=AUDIT.name,
+                    transport="http",
+                    args=ARGS["audit_diff"],
+                    schema=AUDIT.output_schema,
+                    now_sec=real_now + 10,
+                )
+            assert exc2.value.code == "E_L402_CANCELLED"
+            assert exec_count[0] == 1
+            assert lnd_state.sats_settled == 0
+            row = ledger._db.execute(
+                "SELECT status, hold_preimage_hex, receipt_fragment, response_json, receipt_json FROM l402_payments WHERE payment_hash=?",
+                (inv.payment_hash_hex,),
+            ).fetchone()
+            assert row["status"] == "CANCELLED"
+            assert row["hold_preimage_hex"] is None
+            assert row["receipt_fragment"] is None
+            assert row["response_json"] is None
+            assert row["receipt_json"] is None
+            assert ledger.get_stats()["gross_micro_calls"] == 0
+            assert ledger.get_stats()["sats_settled_mainnet"] == 0
+
+    # Case 2: LND reports OPEN or incomplete coverage while in SETTLING -> 402 E_PAYMENT_REQUIRED
+    t0 = 1_800_000_000
+    mock_backend = MockLightningBackend(hold_invoice=True)
+    orig_mock_settle = mock_backend.settle_invoice
+    mock_backend.settle_invoice = Mock(side_effect=SubcentError("E_LN_UNAVAILABLE", "down"))
+    with ClearingLedger(":memory:") as ledger:
+        inv, _, mac_payload = _register_and_mint(
+            ledger, mock_backend, AUDIT, now_sec=t0, expiry_sec=600, amount_sats=8
+        )
+        mock_backend.accept_hold_htlc(inv.payment_hash_hex)
+        with pytest.raises(SubcentError) as exc_down:
+            ledger.execute_l402_call(
+                macaroon_payload=mac_payload,
+                preimage_hex="hold",
+                backend=mock_backend,
+                execute=lambda a: AUDIT.execute(a, server_kp=ledger.server_kp),
+                endpoint=AUDIT.path,
+                tool_name=AUDIT.name,
+                transport="http",
+                args=ARGS["audit_diff"],
+                schema=AUDIT.output_schema,
+                now_sec=t0 + 5,
+            )
+        assert exc_down.value.code == "E_LN_UNAVAILABLE"
+
+        # Simulate HTLC reverting to OPEN, then incomplete coverage (MPP split)
+        with patch.object(
+            mock_backend,
+            "lookup_invoice",
+            return_value=InvoiceStatus(payment_hash_hex=inv.payment_hash_hex, state="OPEN"),
+        ):
+            with pytest.raises(SubcentError) as exc_open:
+                ledger.execute_l402_call(
+                    macaroon_payload=mac_payload,
+                    preimage_hex="hold",
+                    backend=mock_backend,
+                    execute=Mock(side_effect=AssertionError("must not re-execute")),
+                    endpoint=AUDIT.path,
+                    tool_name=AUDIT.name,
+                    transport="http",
+                    args=ARGS["audit_diff"],
+                    schema=AUDIT.output_schema,
+                    now_sec=t0 + 10,
+                )
+            assert exc_open.value.code == "E_PAYMENT_REQUIRED"
+            assert ledger.is_l402_settling(inv.payment_hash_hex) is True
+
+        with patch.object(
+            mock_backend,
+            "lookup_invoice",
+            return_value=InvoiceStatus(
+                payment_hash_hex=inv.payment_hash_hex,
+                state="ACCEPTED",
+                coverage_msat=4000,
+                accepted_htlc_count=2,
+                min_htlc_expiry_height=870_200,
+                block_height=870_000,
+            ),
+        ):
+            with pytest.raises(SubcentError) as exc_cov:
+                ledger.execute_l402_call(
+                    macaroon_payload=mac_payload,
+                    preimage_hex="hold",
+                    backend=mock_backend,
+                    execute=Mock(side_effect=AssertionError("must not re-execute")),
+                    endpoint=AUDIT.path,
+                    tool_name=AUDIT.name,
+                    transport="http",
+                    args=ARGS["audit_diff"],
+                    schema=AUDIT.output_schema,
+                    now_sec=t0 + 12,
+                )
+            assert exc_cov.value.code == "E_PAYMENT_REQUIRED"
+            assert ledger.is_l402_settling(inv.payment_hash_hex) is True
+
+        # Once full coverage is present and backend recovers, retry succeeds cleanly!
+        mock_backend.settle_invoice = orig_mock_settle
+        res_ok = ledger.execute_l402_call(
+            macaroon_payload=mac_payload,
+            preimage_hex="hold",
+            backend=mock_backend,
+            execute=Mock(side_effect=AssertionError("must not re-execute")),
+            endpoint=AUDIT.path,
+            tool_name=AUDIT.name,
+            transport="http",
+            args=ARGS["audit_diff"],
+            schema=AUDIT.output_schema,
+            now_sec=t0 + 15,
+        )
+        assert res_ok["ok"] is True
+        assert mock_backend.get_invoice_state(inv.payment_hash_hex) == "SETTLED"
+
+
+def test_settling_rejects_mismatched_args_transport_or_preimage_and_serializes_concurrent_retries():
+    """Tampered retry args/transport/preimage are rejected without poisoning SETTLING; concurrent retries deliver once."""
+    lnd_state = RealisticLndState(block_height=870_000)
+    with realistic_lnd_server(lnd_state) as base_url:
+        backend = LndLightningBackend(
+            rest_url=base_url,
+            macaroon_hex=lnd_state.mac_hex,
+            hold_invoice=True,
+        )
+        orig_settle = backend.settle_invoice
+        drop_once = [True]
+
+        def settle_and_drop(preimage_hex: str, *, expected_payment_hash_hex: str) -> None:
+            orig_settle(preimage_hex, expected_payment_hash_hex=expected_payment_hash_hex)
+            if drop_once[0]:
+                drop_once[0] = False
+                raise SubcentError("E_LN_UNAVAILABLE", "Dropped after LND settle")
+
+        backend.settle_invoice = settle_and_drop  # type: ignore[method-assign]
+        exec_count = [0]
+
+        def counted_audit(a, **kw):
+            exec_count[0] += 1
+            return AUDIT.execute(a, **kw)
+
+        with ClearingLedger(":memory:") as ledger:
+            app = SubcentServerApp(ledger, ln_backend=backend, **HOOKS)
+            app.routes = {**app.routes, AUDIT.path: (replace(AUDIT, execute=counted_audit), "")}
+            app.tools = {**app.tools, AUDIT.name: replace(AUDIT, execute=counted_audit)}
+            with serving(create_http_server(app, port=0)) as server:
+                st0, h0, _ = raw_request(server, AUDIT.path, ARGS["audit_diff"], {"X-Valun-Rail": "l402"})
+                assert st0 == 402
+                mac, _ = parse_l402_www_auth(h0["WWW-Authenticate"])
+                ph = h0["X-Valun-Payment-Hash"]
+                lnd_state.accept_single_htlc(ph, amt_msat=8000, expiry_height=870_200)
+
+                st_drop, _, _ = raw_request(
+                    server, AUDIT.path, ARGS["audit_diff"], {"Authorization": f"L402 {mac}:hold"}
+                )
+                assert st_drop == 503
+                assert exec_count[0] == 1
+                assert ledger.is_l402_settling(ph) is True
+
+                # 1. Retry with DIFFERENT args -> 401 E_L402_INVALID, SETTLING preserved
+                tampered_args = {**ARGS["audit_diff"], "diff": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"}
+                st_arg, h_arg, body_arg = raw_request(
+                    server, AUDIT.path, tampered_args, {"Authorization": f"L402 {mac}:hold"}
+                )
+                assert st_arg == 401 and body_arg["error_code"] == "E_L402_INVALID"
+                assert "X-Valun-Proof" not in h_arg
+                assert ledger.is_l402_settling(ph) is True
+
+                # 2. Retry with bogus preimage -> 401 E_L402_INVALID, SETTLING preserved
+                st_badpre, _, body_badpre = raw_request(
+                    server, AUDIT.path, ARGS["audit_diff"], {"Authorization": f"L402 {mac}:{'00' * 32}"}
+                )
+                assert st_badpre == 401 and body_badpre["error_code"] == "E_L402_INVALID"
+                assert ledger.is_l402_settling(ph) is True
+
+                # 3. Retry over wrong transport (MCP instead of HTTP) -> 401 E_L402_INVALID, SETTLING preserved
+                mcp_body = rpc("tools/call", name=AUDIT.name, arguments=ARGS["audit_diff"])
+                st_mcp, _, body_mcp = raw_request(
+                    server,
+                    "/mcp",
+                    mcp_body,
+                    {"MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Authorization": f"L402 {mac}:hold"},
+                )
+                assert st_mcp == 401
+                assert body_mcp["error"]["data"]["error_code"] == "E_L402_INVALID"
+                assert ledger.is_l402_settling(ph) is True
+
+                # 4. 8 concurrent legitimate retries: exactly 1 gets 200, 7 get 409 E_L402_REPLAY!
+                def retry_hit(_):
+                    return raw_request(
+                        server, AUDIT.path, ARGS["audit_diff"], {"Authorization": f"L402 {mac}:hold"}
+                    )
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    results = list(pool.map(retry_hit, range(8)))
+
+                ok_res = [(s, h, b) for s, h, b in results if s == 200]
+                rep_res = [(s, h, b) for s, h, b in results if s == 409]
+                assert len(ok_res) == 1
+                assert len(rep_res) == 7
+                assert all(b["error_code"] == "E_L402_REPLAY" for _, _, b in rep_res)
+                assert verify_receipt_offline(
+                    ok_res[0][1]["X-Valun-Verify-Url"],
+                    expected_server_pubkey_hex=ledger.server_pubkey_hex,
+                )["ok"] is True
+                assert exec_count[0] == 1
+                assert lnd_state.settle_calls == 1
+                assert len(ledger._l402_locks) == 0
+                stats = ledger.get_stats()
+                assert stats["gross_micro_calls"] == 1
+                assert stats["sats_settled_mainnet"] == 8
+                assert stats["replays_blocked"] == 7
+                assert stats["custody_held_micro"] == 0
+                assert stats["leaked_micro"] == 0
+
+
+def test_legacy_l402_payments_table_migrates_atomically_to_support_settling(tmp_path):
+    """Opening a pre-L2-04 SQLite DB (without SETTLING in CHECK or new columns) migrates cleanly."""
+    db_path = tmp_path / "legacy_pre_l204.db"
+    t0 = 1_800_000_000
+    backend = MockLightningBackend(hold_invoice=True)
+    inv_existing = backend.create_invoice(amount_sats=3, memo="legacy", expiry_sec=600, now_sec=t0)
+
+    # Seed an exact pre-L2-04 l402_payments schema lacking 'SETTLING' and cached payload columns.
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """CREATE TABLE l402_payments(
+                payment_hash TEXT PRIMARY KEY, endpoint TEXT NOT NULL, tool_name TEXT NOT NULL,
+                protocol TEXT NOT NULL, transport TEXT NOT NULL CHECK(transport IN ('http','mcp')),
+                payment_rail TEXT NOT NULL, amount_micro INTEGER NOT NULL, amount_sats INTEGER NOT NULL,
+                hold_invoice INTEGER NOT NULL CHECK(hold_invoice IN (0,1)),
+                status TEXT NOT NULL CHECK(status IN ('PENDING','SETTLED','CANCELLED')),
+                bolt11 TEXT NOT NULL, hold_preimage_hex TEXT, schema_sha256 TEXT NOT NULL,
+                input_sha256 TEXT, output_sha256 TEXT, receipt_fragment TEXT,
+                created_at INTEGER NOT NULL, settled_at INTEGER,
+                expires_at INTEGER,
+                is_benchmark INTEGER NOT NULL DEFAULT 0 CHECK(is_benchmark IN (0,1))
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO l402_payments(
+                payment_hash, endpoint, tool_name, protocol, transport, payment_rail,
+                amount_micro, amount_sats, hold_invoice, status, bolt11, hold_preimage_hex,
+                schema_sha256, created_at, expires_at, is_benchmark
+            ) VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?,?,?,?,?,0)""",
+            (
+                inv_existing.payment_hash_hex, EXTRACT.path, EXTRACT.name, "l402", "http",
+                inv_existing.payment_rail, EXTRACT.price_micro_usd, inv_existing.amount_sats,
+                1, inv_existing.bolt11, inv_existing.preimage_hex, EXTRACT.schema_sha256,
+                t0, inv_existing.expires_at,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with ClearingLedger(db_path) as ledger:
+        ddl = ledger._db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='l402_payments'"
+        ).fetchone()[0]
+        assert "'SETTLING'" in ddl
+        cols = {r[1] for r in ledger._db.execute("PRAGMA table_info(l402_payments)").fetchall()}
+        assert {"response_json", "receipt_json", "settling_at"} <= cols
+        assert ledger._db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+        # Pre-existing PENDING row was preserved and can now enter SETTLING and complete to SETTLED!
+        codec = L402MacaroonCodec(ledger.server_kp.secret_bytes)
+        mac = codec.mint(
+            payment_hash_hex=inv_existing.payment_hash_hex,
+            endpoint=EXTRACT.path,
+            tool_name=EXTRACT.name,
+            amount_micro=EXTRACT.price_micro_usd,
+            amount_sats=inv_existing.amount_sats,
+            schema_sha256=EXTRACT.schema_sha256,
+            payment_rail=inv_existing.payment_rail,
+            hold=True,
+            issued_at=t0,
+            expires_at=inv_existing.expires_at,
+        )
+        mac_payload = codec.verify(
+            mac,
+            expected_endpoint=EXTRACT.path,
+            expected_tool_name=EXTRACT.name,
+            expected_amount_micro=EXTRACT.price_micro_usd,
+            expected_schema_sha256=EXTRACT.schema_sha256,
+            now_sec=t0 + 10,
+        )
+        backend.accept_hold_htlc(inv_existing.payment_hash_hex)
+        orig_settle = backend.settle_invoice
+        backend.settle_invoice = Mock(side_effect=SubcentError("E_LN_UNAVAILABLE", "temp"))
+        with pytest.raises(SubcentError) as exc:
+            ledger.execute_l402_call(
+                macaroon_payload=mac_payload,
+                preimage_hex="hold",
+                backend=backend,
+                execute=lambda a: EXTRACT.execute(
+                    a, resolver=HOOKS["resolver"], connect_fn=HOOKS["connect_fn"]
+                ),
+                endpoint=EXTRACT.path,
+                tool_name=EXTRACT.name,
+                transport="http",
+                args=ARGS["extract"],
+                schema=EXTRACT.output_schema,
+                now_sec=t0 + 10,
+            )
+        assert exc.value.code == "E_LN_UNAVAILABLE"
+        assert ledger.is_l402_settling(inv_existing.payment_hash_hex) is True
+
+        backend.settle_invoice = orig_settle
+        res = ledger.execute_l402_call(
+            macaroon_payload=mac_payload,
+            preimage_hex="hold",
+            backend=backend,
+            execute=Mock(side_effect=AssertionError("must not re-execute")),
+            endpoint=EXTRACT.path,
+            tool_name=EXTRACT.name,
+            transport="http",
+            args=ARGS["extract"],
+            schema=EXTRACT.output_schema,
+            now_sec=t0 + 15,
+        )
+        assert res["ok"] is True
+        assert backend.get_invoice_state(inv_existing.payment_hash_hex) == "SETTLED"
+        assert ledger.get_stats()["gross_micro_calls"] == 1
+        assert ledger.get_stats()["custody_held_micro"] == 0
+        assert ledger.get_stats()["leaked_micro"] == 0

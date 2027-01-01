@@ -411,10 +411,22 @@ class SubcentServerApp:
         if protocol == "l402":
             if self.ln_backend is None:
                 raise SubcentError("E_LN_UNAVAILABLE", "Lightning L402 provider is not configured")
-            mac_payload = self.macaroons.verify(
-                ctx["macaroon"], expected_endpoint=spec.path, expected_tool_name=spec.name,
-                expected_amount_micro=spec.price_micro_usd, expected_schema_sha256=spec.schema_sha256,
-            )
+            try:
+                mac_payload = self.macaroons.verify(
+                    ctx["macaroon"], expected_endpoint=spec.path, expected_tool_name=spec.name,
+                    expected_amount_micro=spec.price_micro_usd, expected_schema_sha256=spec.schema_sha256,
+                )
+            except SubcentError as exc:
+                if exc.code != "E_L402_INVALID" or "expired" not in exc.message.lower():
+                    raise
+                candidate = self.macaroons.verify(
+                    ctx["macaroon"], expected_endpoint=spec.path, expected_tool_name=spec.name,
+                    expected_amount_micro=spec.price_micro_usd, expected_schema_sha256=spec.schema_sha256,
+                    allow_expired=True,
+                )
+                if not self.ledger.is_l402_settling(candidate["payment_hash"]):
+                    raise
+                mac_payload = candidate
             result = self.ledger.execute_l402_call(
                 macaroon_payload=mac_payload, preimage_hex=ctx["preimage_hex"],
                 backend=self.ln_backend, execute=execute, endpoint=spec.path,

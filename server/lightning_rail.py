@@ -1322,6 +1322,7 @@ class L402MacaroonCodec:
         expected_amount_micro: int,
         expected_schema_sha256: str,
         now_sec: int | None = None,
+        allow_expired: bool = False,
     ) -> dict[str, Any]:
         if type(macaroon) is not str or macaroon.count(".") != 1:
             raise SubcentError("E_L402_INVALID", "Malformed L402 macaroon")
@@ -1358,9 +1359,10 @@ class L402MacaroonCodec:
             raise SubcentError("E_L402_INVALID", "L402 macaroon does not match endpoint or price")
         if payload["schema_sha256"] != expected_schema_sha256:
             raise SubcentError("E_SCHEMA_DRIFT", "L402 macaroon schema commitment mismatch")
-        now = _now_ts(now_sec)
-        if payload["expires_at"] <= now:
-            raise SubcentError("E_L402_INVALID", "L402 macaroon expired")
+        if not allow_expired:
+            now = _now_ts(now_sec)
+            if payload["expires_at"] <= now:
+                raise SubcentError("E_L402_INVALID", "L402 macaroon expired")
         return payload
 
 

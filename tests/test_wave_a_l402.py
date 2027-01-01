@@ -627,28 +627,33 @@ def test_lnd_adapter_hold_invoice_mainnet_cancel_and_settle():
                     200,
                     {
                         "identity_pubkey": "02" + "11" * 32,
-                        "version": "0.18.0-beta",
+                        "version": "0.18.3-beta commit=v0.18.3-beta",
                         "block_height": 870000,
                         "synced_to_chain": True,
                         "synced_to_graph": True,
                         "chains": [{"chain": "bitcoin", "network": "mainnet"}],
-                        "has_list_accepted_htlcs": True,
-                        "has_hold_invoices": True,
                     },
                 )
             if self.path.startswith("/v2/invoices/lookup"):
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                ph = qs["payment_hash"][0]
-                rec = invoices[ph]
+                raw_ph = qs["payment_hash"][0]
+                assert "+" not in raw_ph and "/" not in raw_ph
+                ph_bytes = base64.urlsafe_b64decode(raw_ph + "=" * (-len(raw_ph) % 4))
+                assert len(ph_bytes) == 32
+                ph = ph_bytes.hex()
+                rec = invoices.get(ph)
+                if rec is None:
+                    return self._send_json(404, {"code": 5, "message": "unable to locate invoice", "details": []})
                 events.append(f"lookup:{ph[:8]}")
                 return self._send_json(
                     200,
                     {
+                        "r_hash": base64.b64encode(ph_bytes).decode("ascii"),
                         "state": rec["state"],
                         "value_msat": str(rec["amount_msat"]),
                         "payment_request": rec["bolt11"],
                         "htlcs": (
-                            [{"chan_id": "1", "htlc_index": 0, "amt_msat": rec["amount_msat"],
+                            [{"chan_id": "1", "htlc_index": "0", "amt_msat": str(rec["amount_msat"]),
                               "accept_height": 870000, "expiry_height": 870200, "state": "ACCEPTED"}]
                             if rec["state"] == "ACCEPTED"
                             else []
@@ -663,6 +668,7 @@ def test_lnd_adapter_hold_invoice_mainnet_cancel_and_settle():
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if self.path == "/v2/invoices/hodl":
+                assert "value" not in body, "LND rejects conflicting value + value_msat"
                 ph_bytes = base64.b64decode(body["hash"])
                 amt_msat = int(body["value_msat"])
                 now = int(time.time())
@@ -675,7 +681,7 @@ def test_lnd_adapter_hold_invoice_mainnet_cancel_and_settle():
                 return self._send_json(200, {"payment_request": bolt11})
             if self.path == "/v2/invoices/cancel":
                 ph_hex = base64.b64decode(body["payment_hash"]).hex()
-                invoices[ph_hex]["state"] = "CANCELLED"
+                invoices[ph_hex]["state"] = "CANCELED"
                 events.append(f"cancel:{ph_hex[:8]}")
                 return self._send_json(200, {})
             if self.path == "/v2/invoices/settle":
@@ -712,7 +718,7 @@ def test_lnd_adapter_hold_invoice_mainnet_cancel_and_settle():
                     )
                     assert st_fail == 422 and h_fail["X-Valun-Hold-Cancelled"] == "1"
                     assert f"cancel:{ph1[:8]}" in events
-                    assert invoices[ph1]["state"] == "CANCELLED"
+                    assert invoices[ph1]["state"] == "CANCELED"
                 finally:
                     app.routes = {**app.routes, AUDIT.path: orig}
 

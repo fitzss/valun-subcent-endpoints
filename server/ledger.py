@@ -950,7 +950,11 @@ class ClearingLedger:
                 raise
             except Exception as exc:
                 if hold_needs_settle:
-                    self._cancel_hold_on_fault(payment_hash_hex, backend, now=now)
+                    if self._cancel_hold_on_fault(payment_hash_hex, backend, now=now):
+                        try:
+                            exc.hold_cancelled = True
+                        except Exception:
+                            pass
                 raise exc
 
             settled_preimage_hex = hold_preimage_hex if hold_needs_settle else preimage_hex

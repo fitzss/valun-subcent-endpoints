@@ -578,12 +578,14 @@ class _Handler(BaseHTTPRequestHandler):
             if retry_after is not None:
                 err_headers["Retry-After"] = str(retry_after)
             response = error.http_status, data, err_headers
-        except (TimeoutError, ConnectionError):
-            response = 408, _invalid().as_dict(), {}
-        except Exception:
+        except (TimeoutError, ConnectionError) as error:
+            err_headers = {"X-Valun-Hold-Cancelled": "1"} if getattr(error, "hold_cancelled", False) else {}
+            response = 408, _invalid().as_dict(), err_headers
+        except Exception as error:
             # Never surface upstream exceptions, credentials, request data or tracebacks.
+            err_headers = {"X-Valun-Hold-Cancelled": "1"} if getattr(error, "hold_cancelled", False) else {}
             response = 500, {"ok": False, "error_code": "E_INTERNAL",
-                             "custody_held_micro": 0, "leaked_micro": 0}, {}
+                             "custody_held_micro": 0, "leaked_micro": 0}, err_headers
         self._send(*response)
 
     do_GET = do_POST = _dispatch

@@ -20,11 +20,14 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from ._valun_loader import (
+    AcceptedHtlc,
     Bolt11Error,
     Bolt11Invoice,
+    HoldInvoiceDurationError,
     HoldInvoiceSnapshot,
     LightningCapabilityError,
     LightningError,
+    LndNodeCapabilities,
     LndRestAdapter,
     LndRpcError,
     encode_test_bolt11,
@@ -53,6 +56,11 @@ ALWAYS_FORBIDDEN_FEATURE_BITS = frozenset({30, 31, 54, 55})
 HOLD_FORBIDDEN_FEATURE_BITS = frozenset({16})
 BASIC_MPP_FEATURE_BITS = frozenset({16, 17})
 L402_PAYMENT_RAILS = ("l402-mainnet", "l402-testnet", "l402-mock")
+MIN_LND_HOLD_VERSION = (0, 15)
+_LND_VERSION_RE = re.compile(r"^\s*v?(\d+)\.(\d+)(?:\.(\d+))?")
+_LND_HOLD_PROBE_HASH = b"\x00" * 32
+_LND_CANCEL_MAX_ATTEMPTS = 3
+_LND_CANCEL_RETRY_DELAY_SEC = 0.05
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"", "0", "false", "no", "off"})
@@ -263,8 +271,371 @@ def _http_json(
     return data
 
 
+def _parse_lnd_version(raw: str) -> tuple[int, int, int] | None:
+    """Parse LND semantic version (e.g. '0.18.3-beta commit=...') into (major, minor, patch)."""
+    if not isinstance(raw, str):
+        return None
+    match = _LND_VERSION_RE.match(raw)
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
+
+
+def _encode_lnd_lookup_hash(payment_hash: bytes) -> str:
+    """Encode a 32-byte payment_hash (r_hash) as padded URL-safe base64 for LND REST query params."""
+    if not isinstance(payment_hash, (bytes, bytearray)) or len(payment_hash) != 32:
+        raise LightningError("payment_hash must be 32 bytes")
+    return base64.urlsafe_b64encode(bytes(payment_hash)).decode("ascii")
+
+
+def _extract_lnd_error_info(exc: LndRpcError) -> tuple[int | None, str]:
+    body = getattr(exc, "body", "") or ""
+    code: int | None = None
+    msg = ""
+    if isinstance(body, str) and body.strip():
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict):
+                raw_code = parsed.get("code")
+                if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                    code = raw_code
+                raw_msg = parsed.get("message") or parsed.get("error") or ""
+                if isinstance(raw_msg, str):
+                    msg = raw_msg.lower()
+        except json.JSONDecodeError:
+            msg = body.lower()
+    if not msg:
+        msg = str(exc).lower()
+    return code, msg
+
+
+def _is_lnd_invoice_not_found(exc: LndRpcError) -> bool:
+    """True iff LND `/v2/invoices/lookup` answered with a real invoice-not-found gRPC error."""
+    status = getattr(exc, "status_code", None)
+    if status not in (404, 500):
+        return False
+    code, msg = _extract_lnd_error_info(exc)
+    if "unable to locate invoice" in msg or "invoice not found" in msg:
+        return True
+    return code == 5 and "invoice" in msg
+
+
+def _is_lnd_already_canceled(exc: LndRpcError) -> bool:
+    _, msg = _extract_lnd_error_info(exc)
+    return "already canceled" in msg or "already cancelled" in msg
+
+
+def _is_lnd_permanent_cancel_error(exc: LndRpcError) -> bool:
+    status = getattr(exc, "status_code", None)
+    code, msg = _extract_lnd_error_info(exc)
+    if (
+        "already settled" in msg
+        or "unable to locate invoice" in msg
+        or "permission denied" in msg
+        or "macaroon" in msg
+    ):
+        return True
+    if status is not None and 400 <= status < 500:
+        return True
+    return code in (3, 5, 7, 12, 16)
+
+
+def _normalize_lnd_state(raw_state: Any, *, default: str) -> str:
+    text = str(default if raw_state in (None, "") else raw_state).strip().upper()
+    if text == "CANCELED":
+        return "CANCELLED"
+    if text in ("OPEN", "ACCEPTED", "SETTLED", "CANCELLED"):
+        return text
+    raise LightningError(f"unknown LND invoice state: {raw_state!r}")
+
+
+class ValunLndRestAdapter(LndRestAdapter):
+    """Real LND v0.15+ REST adapter wrapping valun_core.lightning.LndRestAdapter.
+
+    Fixes P0-3 defects without modifying valun-core:
+    1. Probes real LND v0.15+ `/v1/getinfo` (version/sync) and live `invoicesrpc`
+       `/v2/invoices/lookup` support instead of requiring fictitious `has_list_accepted_htlcs`.
+    2. Encodes `payment_hash` (`r_hash`) as URL-safe base64 (not hex) on `/v2/invoices/lookup`
+       and sends only `value_msat` (never conflicting `value` + `value_msat`) on `/v2/invoices/hodl`.
+    3. Retries transient cancel RPC failures and treats LND's `already canceled` idempotently
+       so cancel-on-fault reliably releases held HTLCs (0 sats charged).
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._cap_lock = threading.Lock()
+
+    def _probe_hold_invoice_rpc(self) -> bool:
+        """Probe `/v2/invoices/lookup` with a base64url dummy hash to verify `invoicesrpc`."""
+        qs = urllib.parse.urlencode({"payment_hash": _encode_lnd_lookup_hash(_LND_HOLD_PROBE_HASH)})
+        try:
+            resp = self._request("GET", f"/v2/invoices/lookup?{qs}")
+        except LndRpcError as exc:
+            return _is_lnd_invoice_not_found(exc)
+        return isinstance(resp, dict) and any(
+            k in resp for k in ("state", "r_hash", "payment_request", "value_msat")
+        )
+
+    def probe_capabilities(self) -> LndNodeCapabilities:
+        """Probe real LND v0.15+ `/v1/getinfo` + `invoicesrpc` hold-invoice support (fail-closed)."""
+        info = self.get_info()
+        chains = info.get("chains") or []
+        network = "unknown"
+        if isinstance(chains, list) and chains:
+            first = chains[0]
+            if isinstance(first, dict) and first.get("network"):
+                network = str(first["network"]).lower()
+        elif info.get("network"):
+            network = str(info["network"]).lower()
+
+        identity_pubkey = str(info.get("identity_pubkey", "")).strip()
+        version_str = str(info.get("version", "")).strip()
+        try:
+            block_height = int(info.get("block_height", 0) or 0)
+        except (ValueError, TypeError) as exc:
+            raise LightningCapabilityError("LND /v1/getinfo returned invalid block_height") from exc
+        synced_to_chain = bool(info.get("synced_to_chain", False))
+        synced_to_graph = bool(info.get("synced_to_graph", False))
+
+        caps_obj = info.get("capabilities") if isinstance(info.get("capabilities"), dict) else {}
+        explicit_htlcs = (
+            bool(info["has_list_accepted_htlcs"])
+            if "has_list_accepted_htlcs" in info
+            else (bool(caps_obj["list_accepted_htlcs"]) if "list_accepted_htlcs" in caps_obj else None)
+        )
+        explicit_hold = (
+            bool(info["has_hold_invoices"])
+            if "has_hold_invoices" in info
+            else (bool(caps_obj["hold_invoices"]) if "hold_invoices" in caps_obj else None)
+        )
+
+        parsed_version = _parse_lnd_version(version_str)
+        min_version_ok = parsed_version is not None and (parsed_version[0], parsed_version[1]) >= MIN_LND_HOLD_VERSION
+
+        if (
+            explicit_htlcs is False
+            or explicit_hold is False
+            or not min_version_ok
+            or not synced_to_chain
+            or not identity_pubkey
+        ):
+            has_list_htlcs = False
+            has_hold = False
+        else:
+            rpc_ok = self._probe_hold_invoice_rpc()
+            has_list_htlcs = rpc_ok
+            has_hold = rpc_ok
+
+        caps = LndNodeCapabilities(
+            identity_pubkey=identity_pubkey,
+            version=version_str,
+            block_height=block_height,
+            synced_to_chain=synced_to_chain,
+            synced_to_graph=synced_to_graph,
+            network=network,
+            has_list_accepted_htlcs=has_list_htlcs,
+            has_hold_invoices=has_hold,
+        )
+        # Only cache positive capabilities so transient unsynced/startup states can recover.
+        self._capabilities = caps if (has_list_htlcs and has_hold) else None
+        return caps
+
+    def require_list_accepted_htlcs(self) -> LndNodeCapabilities:
+        """Fail-closed capability gate for real LND v0.15+ hold invoices and accepted HTLCs."""
+        with self._cap_lock:
+            caps = self._capabilities if self._capabilities is not None else self.probe_capabilities()
+        if not (caps.has_list_accepted_htlcs and caps.has_hold_invoices):
+            raise LightningCapabilityError(
+                "LND node failed v0.15+ synced hold-invoice (`invoicesrpc`) capability check; "
+                "refusing hold invoices"
+            )
+        return caps
+
+    def add_hold_invoice(
+        self,
+        payment_hash: bytes,
+        *,
+        amount_msat: int,
+        description_hash: bytes | None = None,
+        memo: str = "",
+        expiry_sec: int = 1800,
+        cltv_expiry: int = 80,
+    ) -> HoldInvoiceSnapshot:
+        """Create a hold invoice via `POST /v2/invoices/hodl` sending `value_msat` only."""
+        self.require_list_accepted_htlcs()
+        self._guard_mainnet()
+        if not isinstance(payment_hash, (bytes, bytearray)) or len(payment_hash) != 32:
+            raise LightningError("payment_hash must be 32 bytes")
+        ph = bytes(payment_hash)
+        if isinstance(amount_msat, bool) or not isinstance(amount_msat, int) or amount_msat <= 0:
+            raise LightningError("hold invoice amount_msat must be a positive integer")
+        if isinstance(expiry_sec, bool) or not isinstance(expiry_sec, int) or expiry_sec <= 0:
+            raise HoldInvoiceDurationError("expiry_sec must be a positive integer")
+        if expiry_sec > self.max_hold_duration_sec:
+            raise HoldInvoiceDurationError(
+                f"hold invoice expiry {expiry_sec}s exceeds max_hold_duration_sec="
+                f"{self.max_hold_duration_sec}s"
+            )
+        if isinstance(cltv_expiry, bool) or not isinstance(cltv_expiry, int) or cltv_expiry < 18:
+            raise LightningError("cltv_expiry must be an integer >= 18")
+
+        # Real LND rejects setting both `value` and `value_msat`; send `value_msat` only.
+        body: dict[str, Any] = {
+            "hash": base64.b64encode(ph).decode("ascii"),
+            "value_msat": str(amount_msat),
+            "expiry": str(expiry_sec),
+            "cltv_expiry": str(cltv_expiry),
+            "memo": memo,
+        }
+        if description_hash is not None:
+            if not isinstance(description_hash, (bytes, bytearray)) or len(description_hash) != 32:
+                raise LightningError("description_hash must be 32 bytes")
+            body["description_hash"] = base64.b64encode(bytes(description_hash)).decode("ascii")
+
+        resp = self._request("POST", "/v2/invoices/hodl", body)
+        pay_req = str(resp.get("payment_request", ""))
+        expiry_ts = int(resp.get("expiry_ts", _now_ts() + expiry_sec))
+        return HoldInvoiceSnapshot(
+            payment_hash=ph,
+            state="OPEN",
+            expected_msat=amount_msat,
+            htlcs=(),
+            expiry_ts=expiry_ts,
+            payment_request=pay_req,
+        )
+
+    def lookup_hold_invoice(
+        self,
+        payment_hash: bytes,
+        *,
+        expected_msat: int | None = None,
+    ) -> HoldInvoiceSnapshot:
+        """Inspect hold invoice via `GET /v2/invoices/lookup?payment_hash=<base64url>`."""
+        self.require_list_accepted_htlcs()
+        if not isinstance(payment_hash, (bytes, bytearray)) or len(payment_hash) != 32:
+            raise LightningError("payment_hash must be 32 bytes")
+        ph = bytes(payment_hash)
+        qs = urllib.parse.urlencode({"payment_hash": _encode_lnd_lookup_hash(ph)})
+        resp = self._request("GET", f"/v2/invoices/lookup?{qs}")
+
+        raw_r_hash = resp.get("r_hash")
+        if raw_r_hash is not None and raw_r_hash != "":
+            try:
+                if not isinstance(raw_r_hash, str):
+                    raise ValueError("r_hash must be string")
+                padded = raw_r_hash + "=" * (-len(raw_r_hash) % 4)
+                if "-" in padded or "_" in padded:
+                    resp_ph = base64.urlsafe_b64decode(padded)
+                else:
+                    resp_ph = base64.b64decode(padded, validate=True)
+            except (ValueError, TypeError) as exc:
+                raise LightningError("malformed r_hash in LND lookup response") from exc
+            if len(resp_ph) != 32 or not hmac.compare_digest(resp_ph, ph):
+                raise LightningError("LND lookup response r_hash mismatch")
+
+        state = _normalize_lnd_state(resp.get("state"), default="OPEN")
+
+        try:
+            resp_val_msat = resp.get("value_msat")
+            if resp_val_msat is not None and int(resp_val_msat) > 0:
+                inv_expected_msat = int(resp_val_msat)
+            elif resp.get("value") is not None and int(resp["value"]) > 0:
+                inv_expected_msat = int(resp["value"]) * 1000
+            elif expected_msat is not None:
+                inv_expected_msat = expected_msat
+            else:
+                raise LightningError("lookup_hold_invoice response missing invoice value_msat")
+        except (ValueError, TypeError) as exc:
+            raise LightningError("malformed invoice amount in LND lookup response") from exc
+
+        if expected_msat is not None and inv_expected_msat != expected_msat:
+            raise LightningError(
+                f"LND hold invoice amount mismatch: expected {expected_msat} msat, got {inv_expected_msat} msat"
+            )
+
+        target_msat = expected_msat if expected_msat is not None else inv_expected_msat
+        raw_htlcs = resp.get("htlcs")
+        parsed_htlcs: list[AcceptedHtlc] = []
+        if raw_htlcs is not None:
+            if not isinstance(raw_htlcs, list):
+                raise LightningCapabilityError("LND lookup returned non-list htlcs field")
+            for idx, h in enumerate(raw_htlcs):
+                if not isinstance(h, dict):
+                    raise LightningCapabilityError("malformed HTLC entry in LND lookup response")
+                h_state = _normalize_lnd_state(h.get("state"), default="ACCEPTED")
+                try:
+                    amt_msat = int(h["amt_msat"])
+                    htlc_index = int(h.get("htlc_index", idx))
+                    accept_height = int(h.get("accept_height", 0))
+                    expiry_raw = h.get("expiry_height")
+                    expiry_height = int(expiry_raw) if expiry_raw is not None else 0
+                except (KeyError, ValueError, TypeError) as exc:
+                    raise LightningCapabilityError("malformed HTLC numeric field in LND lookup response") from exc
+                if h_state == "ACCEPTED" and expiry_height <= 0:
+                    raise LightningCapabilityError(
+                        "ACCEPTED HTLC entry missing positive `expiry_height`; failing closed"
+                    )
+                parsed_htlcs.append(
+                    AcceptedHtlc(
+                        chan_id=str(h.get("chan_id", "")),
+                        htlc_index=htlc_index,
+                        amt_msat=amt_msat,
+                        accept_height=accept_height,
+                        expiry_height=expiry_height,
+                        state=h_state,
+                    )
+                )
+        elif state == "ACCEPTED":
+            raise LightningCapabilityError(
+                "LND lookup returned ACCEPTED hold invoice without `htlcs` array; failing closed"
+            )
+
+        try:
+            creation_date = int(resp.get("creation_date", 0) or 0)
+            expiry_s = int(resp.get("expiry", DEFAULT_L402_EXPIRY_SEC) or DEFAULT_L402_EXPIRY_SEC)
+            expiry_ts = int(resp.get("expiry_ts", creation_date + expiry_s if creation_date else 0))
+            settled_at_raw = resp.get("settle_date")
+            settled_at = int(settled_at_raw) if settled_at_raw not in (None, "", 0, "0") else None
+        except (ValueError, TypeError) as exc:
+            raise LightningError("malformed timestamp in LND lookup response") from exc
+
+        return HoldInvoiceSnapshot(
+            payment_hash=ph,
+            state=state,
+            expected_msat=target_msat,
+            htlcs=tuple(parsed_htlcs),
+            expiry_ts=expiry_ts,
+            payment_request=str(resp.get("payment_request", "")),
+            settled_at=settled_at,
+        )
+
+    def cancel_invoice(self, payment_hash: bytes) -> dict[str, Any]:
+        """Cancel a hold invoice via `POST /v2/invoices/cancel` with transient retry & idempotency."""
+        if not isinstance(payment_hash, (bytes, bytearray)) or len(payment_hash) != 32:
+            raise LightningError("payment_hash must be 32 bytes")
+        ph = bytes(payment_hash)
+        body = {"payment_hash": base64.b64encode(ph).decode("ascii")}
+        last_exc: Exception | None = None
+        for attempt in range(_LND_CANCEL_MAX_ATTEMPTS):
+            try:
+                return self._request("POST", "/v2/invoices/cancel", body)
+            except LndRpcError as exc:
+                if _is_lnd_already_canceled(exc):
+                    return {}
+                last_exc = exc
+                if _is_lnd_permanent_cancel_error(exc) or attempt + 1 >= _LND_CANCEL_MAX_ATTEMPTS:
+                    raise
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt + 1 >= _LND_CANCEL_MAX_ATTEMPTS:
+                    raise
+            time.sleep(_LND_CANCEL_RETRY_DELAY_SEC)
+        assert last_exc is not None
+        raise last_exc
+
+
 class LndLightningBackend:
-    """Wraps valun_core.lightning.LndRestAdapter with optional hold-invoice delivery latch."""
+    """Wraps ValunLndRestAdapter with optional hold-invoice delivery latch."""
 
     provider_name = "lnd"
 
@@ -283,7 +654,7 @@ class LndLightningBackend:
             raise SubcentError("E_LN_CONFIG", "Invalid VALUN_LND_MACAROON_HEX")
         ssl_ctx = _build_ssl_context(tls_cert_b64)
         self.hold_invoice = bool(hold_invoice)
-        self.adapter = LndRestAdapter(
+        self.adapter = ValunLndRestAdapter(
             base_url,
             macaroon_hex=mac,
             timeout_sec=timeout_sec,
@@ -316,11 +687,11 @@ class LndLightningBackend:
                 ph_hex = payment_hash.hex()
                 preimage_hex: str | None = preimage.hex()
             else:
+                # Real LND rejects setting both `value` and `value_msat`; send `value_msat` only.
                 resp = self.adapter._request(
                     "POST",
                     "/v1/invoices",
                     {
-                        "value": str(amount_sats),
                         "value_msat": str(amount_sats * 1000),
                         "memo": memo,
                         "expiry": str(expiry_sec),

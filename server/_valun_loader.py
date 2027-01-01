@@ -32,12 +32,15 @@ from valun_core.erc8004_accountability import (
     encode_proof_fragment,
 )
 from valun_core.lightning import (
+    AcceptedHtlc,
     Bolt11Error,
     Bolt11Invoice,
     Bolt11ValidationError,
+    HoldInvoiceDurationError,
     HoldInvoiceSnapshot,
     LightningCapabilityError,
     LightningError,
+    LndNodeCapabilities,
     LndRestAdapter,
     LndRpcError,
     encode_test_bolt11,

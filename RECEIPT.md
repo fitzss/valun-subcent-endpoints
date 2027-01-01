@@ -1,10 +1,10 @@
 # `valun-subcent-endpoints` Verification Receipt — 3 Live Sub-Cent Agent Tools (`$0.003–$0.008`) + 5-Line Open Clearing Starter Kit
 
 - **Date:** `2026-12-22`
-- **Repository Root:** `C:\Users\fitzd\valun-subcent-endpoints`
-- **Drive Mirror Drop:** `C:\Users\fitzd\Valun-Truth\SPRINT_DROPS\120_VALUN_SUBCENT_ENDPOINTS_RECEIPT.md`
+- **Repository Root:** `.` (`valun-subcent-endpoints`)
+- **Receipt Artifact:** `RECEIPT.md`
 - **Core Cryptographic & Clearing Dependency:** `valun-core==1.2.1` installed strictly inside project-local `.venv` (RFC 8785 JCS, `secp256k1` hedged Ergo-compatible Schnorr with `hmac.compare_digest` compressed-point wrapper `schnorr_verify_ct`, bounded raw-DEFLATE `#proof=v1z.` receipts, `normalize_domain`, `ClearingEdge` / exact integer accounting)
-- **Delegated Engineering & Adversarial Verification:** Delegated across 4 scoped waves to **Codex `gpt-6.3-astra`** under OS-level `workspace-write` isolation (`-s workspace-write -C C:\Users\fitzd\valun-subcent-endpoints`), with inter-wave architectural review and independent full verification on Windows Python `3.14.7` (`pytest 9.2.0`) and Node `v24.21.0`
+- **Delegated Engineering & Adversarial Verification:** Delegated across 4 scoped waves to **Codex `gpt-6.3-astra`** under OS-level `workspace-write` isolation (`-s workspace-write -C .`), with inter-wave architectural review and independent full verification on Windows Python `3.14.7` (`pytest 9.2.0`) and Node `v24.21.0`
 - **Custody, Dependency & Fail-Closed Invariants:**
   - **ZERO CUSTODY (`custody_held_micro == 0`, `leaked_micro == 0`)** — zero API keys required for callers; signed off-chain vouchers and exact integer `USD_MICRO` (`$1.00 = 1,000,000`) tab clearing only; no funds held, escrowed, or transmitted; `E_MAINNET_BLOCKED` enforced on mainnet settlement networks.
   - **ZERO External Web Frameworks & ZERO External npm Packages** — Python stdlib (`http.server`, `sqlite3`, `html.parser`, `socket`, `ssl`, `ipaddress`, RFC 1035 DNS wire client) + `valun-core==1.2.1` only; Node `v24` stdlib only (`0` runtime dependencies in `package.json`); Cloudflare Worker uses Web Standard APIs only.
@@ -51,7 +51,7 @@
 | **Live Public Internet Tool Probe** | Direct execution of `extract` (`https://example.com`), `verify_domain` (`example.com`), and `audit_diff` | **PASS** | Live pinned-IP HTTPS fetch (`200`, `example.com`, `'Example Domain'`, `25` words, `schema_sha256` matched), live RFC 1035 DNS (`A`, `MX`, `SPF`, `DMARC`) + live `TLSv1.3` verified cert (`score: 75`, grade `B`), signed `audit_diff` `FAIL` verdict (`sig_ok: True`) |
 | **5-Line Starter Demos (Python & Node)** | `starter/python/example_5line.py --demo` & `starter/node/example_5line.mjs --demo` | **PASS** | Both execute `$0.002` (`2,000` `USD_MICRO`) calls, settle `1 → 1` tabs, and verify both `valun-subcent-call-receipt/1` and `valun-subcent-tab-settlement/1` `#proof=v1z.` bundles offline (`0` RPC) |
 | **Anti-Custody & Dependency Lint** | `.\.venv\Scripts\python.exe -B scripts/anti_custody_lint.py` | **PASS** | **`36` files checked, `0` findings** (`valun-core==1.2.1` sole runtime dependency, `0` npm deps, `0` web frameworks, `0` custodial constructs, `0` live secrets) |
-| **Valun Canon Originality & Voice Lint** | `.\.venv\Scripts\python.exe -B C:\Users\fitzd\valun-canon\scripts\canon_lint.py` | **PASS** | **`0` verbatim 8-gram overlaps** against `5,762` quarantined 8-grams, **`0` banned custodial/hype terms** across `README.md`, `RECEIPT.md`, `server/`, `starter/`, `deploy/`, `scripts/`, and `tests/` |
+| **Valun Canon Originality & Voice Lint** | `python -B ../valun-canon/scripts/canon_lint.py` | **PASS** | **`0` verbatim 8-gram overlaps** against `5,762` quarantined 8-grams, **`0` banned custodial/hype terms** across `README.md`, `RECEIPT.md`, `server/`, `starter/`, `deploy/`, `scripts/`, and `tests/` |
 | **Workspace Bytecode & Artifact Hygiene** | Full filesystem scan outside `.venv` / `.git` | **PASS** | **`0`** `.pyc`/`.pyo` files, **`0`** stray `.db`/`.db-wal`/`.key` or `tmp*` artifacts |
 
 ---
@@ -62,30 +62,30 @@ All six sibling repositories were cryptographically tree-hashed before initializ
 
 | Read-Only Repository | File Count | Total Bytes | Pre- & Post-Build Tree SHA-256 | Match |
 | :--- | ---: | ---: | :--- | :---: |
-| `C:\Users\fitzd\valun-v121-final-seal` | `1,757 / 1,757` | `310,569,731` | `09f7175574d2aae1677e2c3260bedc1d9980ea564dfebb9fa64f575758bb3cf8` | **100% IDENTICAL (`0 B` Δ)** |
-| `C:\Users\fitzd\bindvalun-x` | `82 / 82` | `8,364,025` | `92afd469953f32225c90409dec982759798dcaa6a104e1c6e1e5bd589c60dda3` | **100% IDENTICAL (`0 B` Δ)** |
-| `C:\Users\fitzd\valun-meta-daemon` | `2,146 / 2,146` | `48,660,404` | `298bd1a568d07488d090a648e75fc253f13e071cd737fbea68ab563734de2f39` | **100% IDENTICAL (`0 B` Δ)** |
-| `C:\Users\fitzd\valun-economy-lab` | `31 / 31` | `4,522,861` | `4579cbbc3a179557605980ee28c95858ef1913206d62a855ab9ca19f290e191c` | **100% IDENTICAL (`0 B` Δ)** |
-| `C:\Users\fitzd\valun-studio` | `28,105 / 28,105` | `2,532,770,106` | `b51f57bb482b43e2012e37ce4f9d17e978080aee2b2ce7834c91690e1a241f14` | **100% IDENTICAL (`0 B` Δ)** |
-| `C:\Users\fitzd\www-v7-dichroic` | `58 / 58` | `10,773,793` | `3e7ee848da97e8c5749b6a990c39b0ed02d2de1a0b2d8ec3e2632ae4a12f1379` | **100% IDENTICAL (`0 B` Δ)** |
+| `../valun-v121-final-seal` | `1,757 / 1,757` | `310,569,731` | `09f7175574d2aae1677e2c3260bedc1d9980ea564dfebb9fa64f575758bb3cf8` | **100% IDENTICAL (`0 B` Δ)** |
+| `../bindvalun-x` | `82 / 82` | `8,364,025` | `92afd469953f32225c90409dec982759798dcaa6a104e1c6e1e5bd589c60dda3` | **100% IDENTICAL (`0 B` Δ)** |
+| `../valun-meta-daemon` | `2,146 / 2,146` | `48,660,404` | `298bd1a568d07488d090a648e75fc253f13e071cd737fbea68ab563734de2f39` | **100% IDENTICAL (`0 B` Δ)** |
+| `../valun-economy-lab` | `31 / 31` | `4,522,861` | `4579cbbc3a179557605980ee28c95858ef1913206d62a855ab9ca19f290e191c` | **100% IDENTICAL (`0 B` Δ)** |
+| `../valun-studio` | `28,105 / 28,105` | `2,532,770,106` | `b51f57bb482b43e2012e37ce4f9d17e978080aee2b2ce7834c91690e1a241f14` | **100% IDENTICAL (`0 B` Δ)** |
+| `../www-v7-dichroic` | `58 / 58` | `10,773,793` | `3e7ee848da97e8c5749b6a990c39b0ed02d2de1a0b2d8ec3e2632ae4a12f1379` | **100% IDENTICAL (`0 B` Δ)** |
 
 ---
 
-## 4. Architecture Inventory (`C:\Users\fitzd\valun-subcent-endpoints`)
+## 4. Architecture Inventory (`valun-subcent-endpoints`)
 
-- **`server/`** — [__init__.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/__init__.py) (`419 B`), [_valun_loader.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/_valun_loader.py) (`2,442 B`), [errors.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/errors.py) (`1,473 B`), [jcs_strict.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/jcs_strict.py) (`9,641 B`), [ssrf.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/ssrf.py) (`12,746 B`), [ledger.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/ledger.py) (`27,817 B`), [receipts.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/receipts.py) (`9,105 B`), [protocol.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/protocol.py) (`8,536 B`), [clearing_strip.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/clearing_strip.py) (`8,138 B`), [app.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/app.py) (`19,181 B`)
-- **`server/tools/`** — [__init__.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/tools/__init__.py) (`5,647 B`), [extract.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/tools/extract.py) (`8,272 B`), [verify_domain.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/tools/verify_domain.py) (`13,928 B`), [audit_diff.py](file:///C:/Users/fitzd/valun-subcent-endpoints/server/tools/audit_diff.py) (`10,293 B`)
-- **`starter/python/`** — [__init__.py](file:///C:/Users/fitzd/valun-subcent-endpoints/starter/python/__init__.py) (`206 B`), [valun_tab.py](file:///C:/Users/fitzd/valun-subcent-endpoints/starter/python/valun_tab.py) (`9,304 B`), [example_5line.py](file:///C:/Users/fitzd/valun-subcent-endpoints/starter/python/example_5line.py) (`988 B`)
-- **`starter/node/`** — [crypto_core.mjs](file:///C:/Users/fitzd/valun-subcent-endpoints/starter/node/crypto_core.mjs) (`21,405 B`), [protocol.mjs](file:///C:/Users/fitzd/valun-subcent-endpoints/starter/node/protocol.mjs) (`6,223 B`), [valun_tab.mjs](file:///C:/Users/fitzd/valun-subcent-endpoints/starter/node/valun_tab.mjs) (`15,853 B`), [example_5line.mjs](file:///C:/Users/fitzd/valun-subcent-endpoints/starter/node/example_5line.mjs) (`813 B`)
-- **`deploy/` & Root Packaging** — [Dockerfile](file:///C:/Users/fitzd/valun-subcent-endpoints/Dockerfile) (`861 B`), [fly.toml](file:///C:/Users/fitzd/valun-subcent-endpoints/fly.toml) (`640 B`), [worker.mjs](file:///C:/Users/fitzd/valun-subcent-endpoints/deploy/cloudflare/worker.mjs) (`9,260 B`), [wrangler.toml](file:///C:/Users/fitzd/valun-subcent-endpoints/deploy/cloudflare/wrangler.toml) (`210 B`), [pyproject.toml](file:///C:/Users/fitzd/valun-subcent-endpoints/pyproject.toml) (`308 B`), [package.json](file:///C:/Users/fitzd/valun-subcent-endpoints/package.json) (`285 B`), [README.md](file:///C:/Users/fitzd/valun-subcent-endpoints/README.md) (`8,683 B`), [RECEIPT.md](file:///C:/Users/fitzd/valun-subcent-endpoints/RECEIPT.md)
-- **`scripts/` & `tests/`** — [anti_custody_lint.py](file:///C:/Users/fitzd/valun-subcent-endpoints/scripts/anti_custody_lint.py) (`5,717 B`), [smoke_e2e.py](file:///C:/Users/fitzd/valun-subcent-endpoints/scripts/smoke_e2e.py) (`6,594 B`), [loopback_origin.py](file:///C:/Users/fitzd/valun-subcent-endpoints/tests/loopback_origin.py) (`1,759 B`), [test_wave1.py](file:///C:/Users/fitzd/valun-subcent-endpoints/tests/test_wave1.py) (`26,899 B`), [test_wave2.py](file:///C:/Users/fitzd/valun-subcent-endpoints/tests/test_wave2.py) (`23,150 B`), [test_wave3.py](file:///C:/Users/fitzd/valun-subcent-endpoints/tests/test_wave3.py) (`15,127 B`), [test_adversarial_e2e.py](file:///C:/Users/fitzd/valun-subcent-endpoints/tests/test_adversarial_e2e.py) (`19,399 B`), [test_node_e2e.mjs](file:///C:/Users/fitzd/valun-subcent-endpoints/tests/test_node_e2e.mjs) (`28,802 B`)
+- **`server/`** — [__init__.py](server/__init__.py) (`419 B`), [_valun_loader.py](server/_valun_loader.py) (`2,442 B`), [errors.py](server/errors.py) (`1,473 B`), [jcs_strict.py](server/jcs_strict.py) (`9,641 B`), [ssrf.py](server/ssrf.py) (`12,746 B`), [ledger.py](server/ledger.py) (`27,817 B`), [receipts.py](server/receipts.py) (`9,105 B`), [protocol.py](server/protocol.py) (`8,536 B`), [clearing_strip.py](server/clearing_strip.py) (`8,138 B`), [app.py](server/app.py) (`19,181 B`)
+- **`server/tools/`** — [__init__.py](server/tools/__init__.py) (`5,647 B`), [extract.py](server/tools/extract.py) (`8,272 B`), [verify_domain.py](server/tools/verify_domain.py) (`13,928 B`), [audit_diff.py](server/tools/audit_diff.py) (`10,293 B`)
+- **`starter/python/`** — [__init__.py](starter/python/__init__.py) (`206 B`), [valun_tab.py](starter/python/valun_tab.py) (`9,304 B`), [example_5line.py](starter/python/example_5line.py) (`988 B`)
+- **`starter/node/`** — [crypto_core.mjs](starter/node/crypto_core.mjs) (`21,405 B`), [protocol.mjs](starter/node/protocol.mjs) (`6,223 B`), [valun_tab.mjs](starter/node/valun_tab.mjs) (`15,853 B`), [example_5line.mjs](starter/node/example_5line.mjs) (`813 B`)
+- **`deploy/` & Root Packaging** — [Dockerfile](Dockerfile) (`861 B`), [fly.toml](fly.toml) (`640 B`), [worker.mjs](deploy/cloudflare/worker.mjs) (`9,260 B`), [wrangler.toml](deploy/cloudflare/wrangler.toml) (`210 B`), [pyproject.toml](pyproject.toml) (`308 B`), [package.json](package.json) (`285 B`), [README.md](README.md) (`8,683 B`), [RECEIPT.md](RECEIPT.md)
+- **`scripts/` & `tests/`** — [anti_custody_lint.py](scripts/anti_custody_lint.py) (`5,717 B`), [smoke_e2e.py](scripts/smoke_e2e.py) (`6,594 B`), [loopback_origin.py](tests/loopback_origin.py) (`1,759 B`), [test_wave1.py](tests/test_wave1.py) (`26,899 B`), [test_wave2.py](tests/test_wave2.py) (`23,150 B`), [test_wave3.py](tests/test_wave3.py) (`15,127 B`), [test_adversarial_e2e.py](tests/test_adversarial_e2e.py) (`19,399 B`), [test_node_e2e.mjs](tests/test_node_e2e.mjs) (`28,802 B`)
 
 ---
 
 ## 5. Quick Reproduce & Deploy Commands (Live Deploy Held Pending Approval)
 
 ```powershell
-Set-Location C:\Users\fitzd\valun-subcent-endpoints
+Set-Location .  # repository root (valun-subcent-endpoints)
 $env:PYTHONDONTWRITEBYTECODE = "1"
 
 # 1. Full Python adversarial & E2E suite (52/52 passed)
@@ -101,7 +101,7 @@ node starter/node/example_5line.mjs --demo
 
 # 4. Anti-custody & Valun canon linters (0 findings)
 .\.venv\Scripts\python.exe -B scripts/anti_custody_lint.py
-.\.venv\Scripts\python.exe -B C:\Users\fitzd\valun-canon\scripts\canon_lint.py README.md RECEIPT.md server starter deploy scripts tests
+.\.venv\Scripts\python.exe -B ../valun-canon/scripts/canon_lint.py README.md RECEIPT.md server starter deploy scripts tests
 
 # 5. Run live local server + Dichroic Clearing Strip (http://127.0.0.1:8080/)
 .\.venv\Scripts\python.exe -B -m server.app --host 127.0.0.1 --port 8080 --db :memory:

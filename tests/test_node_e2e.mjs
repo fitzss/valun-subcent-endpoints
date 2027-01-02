@@ -321,6 +321,41 @@ test('Worker local discovery, edge preflight, clean proxy and failures',async()=
   assert.equal(calls.at(-1).url,env.ORIGIN_URL+'/v1/tabs/settle')
   assert.equal((await send(path,'{}',{},{EDGE_FAST_402:'0'})).status,200)
   assert.equal((await send('/',undefined,{},{ORIGIN_URL:'http://origin.example'})).status,502)
+
+  // VALUN_L402_ONLY=1 mainnet mode: truthful network, 404 /.well-known/x402, 400 testnet voucher rails,
+  // bypass edge fast-402 so origin mints real BOLT11 L402 challenges, while keeping eip155:1 blocked.
+  const mainnetEnv = {VALUN_NETWORK:'valun:l402-mainnet',VALUN_L402_ONLY:'1',EDGE_FAST_402:'1'}
+  const mainHealth = await send('/healthz',undefined,{},mainnetEnv)
+  assert.equal(mainHealth.status,200)
+  assert.equal((await mainHealth.json()).network,'valun:l402-mainnet')
+  assert.equal((await send('/healthz',undefined,{},{...mainnetEnv,VALUN_NETWORK:'eip155:1'})).status,403)
+  const mainX402 = await send('/.well-known/x402',undefined,{},mainnetEnv)
+  assert.equal(mainX402.status,404)
+  assert.equal((await mainX402.json()).error_code,'E_NOT_FOUND')
+  const beforeBlocked = calls.length
+  for (const [badPath,badHeaders] of [
+    ['/v1/x402/extract',{}],
+    ['/v1/mpp/extract',{}],
+    [path,{'X-Valun-Rail':'x402'}],
+    [path,{'X-Payment-Protocol':'mpp'}],
+    [path,client.buildX402Headers(v)],
+    [path,client.buildTabHeaders(v)],
+    [path,client.buildMppHeaders(v)]]) {
+    const r = await send(badPath,'{}',badHeaders,mainnetEnv)
+    assert.equal(r.status,400)
+    assert.equal((await r.json()).error_code,'E_HTTP402_INVALID')
+  }
+  assert.equal(calls.length,beforeBlocked)
+  // Unpaid calls bypass edge fast-402 and forward to origin even when EDGE_FAST_402='1'.
+  assert.equal((await send(path,'{}',{},mainnetEnv)).status,200)
+  assert.equal(calls.at(-1).url,env.ORIGIN_URL+path)
+  assert.equal((await send('/mcp',JSON.stringify({id:2,method:'tools/call',params:{name:'extract'}}),{},mainnetEnv)).status,200)
+  assert.equal(calls.at(-1).url,env.ORIGIN_URL+'/mcp')
+  // Historical tab settlement and L402 Authorization still pass through cleanly.
+  assert.equal((await send('/v1/tabs/settle','{}',{},mainnetEnv)).status,200)
+  assert.equal(calls.at(-1).url,env.ORIGIN_URL+'/v1/tabs/settle')
+  assert.equal((await send(path,'{}',{Authorization:'L402 '+('a'.repeat(24))+':'+('0'.repeat(64))},mainnetEnv)).status,200)
+  assert.equal(calls.at(-1).url,env.ORIGIN_URL+path)
 })
 
 const pinHeader = 'X-Valun-Schema-Sha256'

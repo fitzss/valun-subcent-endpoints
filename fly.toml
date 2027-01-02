@@ -7,7 +7,8 @@ primary_region = "iad"
 [env]
   PORT = "8080"
   VALUN_DB_PATH = "/data/valun_subcent.db"
-  VALUN_NETWORK = "valun:subcent-testnet"
+  VALUN_NETWORK = "valun:l402-mainnet"
+  VALUN_L402_ONLY = "1"
   VALUN_CUSTODY_MICRO = "0"
   VALUN_PUBLIC_BASE_URL = "https://valun-subcent-endpoints.fly.dev"
 

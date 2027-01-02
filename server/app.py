@@ -154,12 +154,26 @@ class SubcentServerApp:
                  skill_path: str | Path | None = None,
                  l402_rate_limit: int | None = None,
                  l402_rate_window_sec: int | None = None,
-                 benchmark_auth: str | None = None):
+                 benchmark_auth: str | None = None,
+                 l402_only: bool | None = None):
+        if l402_only is None:
+            raw_l402_only = os.getenv("VALUN_L402_ONLY", "").strip().lower()
+            if raw_l402_only in ("1", "true", "yes", "on"):
+                self.l402_only = True
+            elif raw_l402_only in ("", "0", "false", "no", "off"):
+                self.l402_only = False
+            else:
+                raise SubcentError("E_LN_CONFIG", "Invalid boolean value for VALUN_L402_ONLY")
+        elif type(l402_only) is bool:
+            self.l402_only = l402_only
+        else:
+            raise SubcentError("E_LN_CONFIG", "Invalid boolean value for l402_only")
         if type(network) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", network):
             raise _invalid()
         lower = network.lower()
-        if ("mainnet" in lower or re.fullmatch(r"eip155:0*1", lower)
-                or lower == "bip122:000000000019d6689c085ae165831e93"):
+        if (re.fullmatch(r"eip155:0*1", lower)
+                or (not self.l402_only and ("mainnet" in lower
+                    or lower == "bip122:000000000019d6689c085ae165831e93"))):
             raise SubcentError("E_MAINNET_BLOCKED", "Network is disabled")
         if public_base_url:
             parts = urlsplit(public_base_url)
@@ -172,6 +186,8 @@ class SubcentServerApp:
         self.strip_renderer = strip_renderer
         self.tab_cap_micro = require_int(tab_cap_micro, name="tab_cap_micro")
         self.ln_backend = lightning_backend_from_env() if ln_backend is None else ln_backend
+        if self.l402_only and (self.ln_backend is None or self.ln_backend.provider_name == "mock"):
+            raise SubcentError("E_LN_CONFIG", "VALUN_L402_ONLY requires a live Lightning backend")
         self.btc_usd_price = parse_btc_usd_price(btc_usd_price)
         self.macaroons = L402MacaroonCodec(ledger.server_kp.secret_bytes)
         self.skill_path = Path(skill_path) if skill_path is not None else _DEFAULT_SKILL_PATH
@@ -208,7 +224,9 @@ class SubcentServerApp:
                 or (path == "/stats" and accept.strip().lower() == "text/html")):
             stats = self.ledger.get_stats()
             html = (self.strip_renderer(stats) if self.strip_renderer else
-                    render_clearing_strip_html(stats, self.ledger.get_latest_receipt(), self.tools.values()))
+                    render_clearing_strip_html(
+                        stats, self.ledger.get_latest_receipt(), self.tools.values(),
+                        network=self.network, l402_only=self.l402_only))
             return 200, html, {"Content-Security-Policy": _CSP}
         if path == "/skill.md":
             if not self.skill_path.is_file():
@@ -235,6 +253,8 @@ class SubcentServerApp:
                          "url": self.public_base_url + "/mcp", "stateless": True,
                          "tools": self.descriptors}, {}
         if path == "/.well-known/x402":
+            if self.l402_only:
+                raise SubcentError("E_NOT_FOUND", "x402 rail is disabled; use Lightning L402")
             return 200, {**common, "x402Version": 2, "schemes": ["valun-netted", "exact"],
                          "maxBatchMicro": self.tab_cap_micro,
                          "resources": [{"url": self.public_base_url + spec.path, "method": "POST",
@@ -249,7 +269,7 @@ class SubcentServerApp:
         return bool(provided) and hmac.compare_digest(provided, self._benchmark_auth)
 
     def challenge(self, path, rail, spec, ident, *, client_ip=None, is_benchmark=False):
-        if rail == "l402":
+        if rail == "l402" or self.l402_only:
             return self.challenge_l402(path, spec, ident, client_ip=client_ip, is_benchmark=is_benchmark)
         token = secrets.token_urlsafe(16)
         headers = {"X-Valun-Schema-Sha256": spec.schema_sha256,
@@ -283,6 +303,8 @@ class SubcentServerApp:
             expiry_sec=DEFAULT_L402_EXPIRY_SEC,
             now_sec=now,
         )
+        if self.l402_only and "mainnet" in self.network.lower() and invoice.payment_rail != "l402-mainnet":
+            raise SubcentError("E_LN_CONFIG", "Mainnet server refuses non-mainnet Lightning invoice")
         transport = "mcp" if path == "/mcp" else "http"
         self.ledger.register_l402_invoice(
             invoice, endpoint=spec.path, tool_name=spec.name, transport=transport,
@@ -380,7 +402,13 @@ class SubcentServerApp:
         requested_rail = headers.get("X-Valun-Rail", "").strip().lower()
         if requested_rail and requested_rail not in ("l402", "x402", "mpp", "valun_tab", "mcp"):
             raise SubcentError("E_HTTP402_INVALID", "Unsupported payment rail")
-        if requested_rail == "l402" or requested_protocol == "l402":
+        if self.l402_only:
+            if (rail in ("x402", "mpp")
+                    or (requested_rail and requested_rail != "l402")
+                    or (requested_protocol and requested_protocol != "l402")):
+                raise SubcentError("E_HTTP402_INVALID", "Only Lightning L402 is enabled on this server")
+            rail = "l402"
+        elif requested_rail == "l402" or requested_protocol == "l402":
             if rail and rail != "l402":
                 raise SubcentError("E_HTTP402_INVALID", "Payment protocol does not match route")
             rail = "l402"
@@ -400,6 +428,8 @@ class SubcentServerApp:
                 hdrs = {**hdrs, "MCP-Protocol-Version": mcp_version}
             return status, body_out, hdrs
         protocol = ctx["protocol"]
+        if self.l402_only and protocol != "l402":
+            raise SubcentError("E_HTTP402_INVALID", "Only Lightning L402 is enabled on this server")
         if rail and rail != protocol:
             raise SubcentError("E_HTTP402_INVALID", "Payment protocol does not match route")
 
@@ -439,6 +469,8 @@ class SubcentServerApp:
                     )
                 else:
                     raise
+            if self.l402_only and "mainnet" in self.network.lower() and mac_payload["payment_rail"] != "l402-mainnet":
+                raise SubcentError("E_L402_INVALID", "Mainnet server accepts l402-mainnet macaroons only")
             result = self.ledger.execute_l402_call(
                 macaroon_payload=mac_payload, preimage_hex=ctx["preimage_hex"],
                 backend=self.ln_backend, execute=execute, endpoint=spec.path,

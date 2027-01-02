@@ -4,5 +4,6 @@ compatibility_date = "2026-07-28"
 
 [vars]
 ORIGIN_URL = "https://valun-subcent-endpoints.fly.dev"
-EDGE_FAST_402 = "1"
-VALUN_NETWORK = "valun:subcent-testnet"
+EDGE_FAST_402 = "0"
+VALUN_NETWORK = "valun:l402-mainnet"
+VALUN_L402_ONLY = "1"

@@ -1093,3 +1093,314 @@ def test_worker_l402_and_skill_md_passthrough():
             assert out2["sats"] == "3"
             verified = verify_receipt_offline(out2["proof"], expected_server_pubkey_hex=ledger.server_pubkey_hex)
             assert verified["payload"]["payment_rail"] == "l402-mock"
+
+
+def test_l402_only_mainnet_fail_closed_config(monkeypatch):
+    with ClearingLedger(":memory:") as ledger:
+        # Unset ln_backend or mock backend must fail closed when l402_only=True
+        with pytest.raises(SubcentError) as exc_none:
+            SubcentServerApp(ledger, network="valun:l402-mainnet", l402_only=True)
+        assert exc_none.value.code == "E_LN_CONFIG"
+
+        with pytest.raises(SubcentError) as exc_mock:
+            SubcentServerApp(
+                ledger,
+                network="valun:l402-mainnet",
+                ln_backend=MockLightningBackend(),
+                l402_only=True,
+            )
+        assert exc_mock.value.code == "E_LN_CONFIG"
+
+        # Invalid VALUN_L402_ONLY env value must fail closed
+        monkeypatch.setenv("VALUN_L402_ONLY", "maybe")
+        with pytest.raises(SubcentError) as exc_env:
+            SubcentServerApp(ledger)
+        assert exc_env.value.code == "E_LN_CONFIG"
+        monkeypatch.delenv("VALUN_L402_ONLY", raising=False)
+
+        # Default l402_only=False keeps E_MAINNET_BLOCKED on mainnet networks
+        with pytest.raises(SubcentError) as exc_default_main:
+            SubcentServerApp(ledger, network="valun:l402-mainnet")
+        assert exc_default_main.value.code == "E_MAINNET_BLOCKED"
+
+        # EVM mainnet eip155:1 remains blocked even in l402_only mode
+        dummy_phoenix = PhoenixdLightningBackend(base_url="http://127.0.0.1:9", auth_token="pw")
+        with pytest.raises(SubcentError) as exc_evm:
+            SubcentServerApp(ledger, network="eip155:1", ln_backend=dummy_phoenix, l402_only=True)
+        assert exc_evm.value.code == "E_MAINNET_BLOCKED"
+
+
+def test_l402_only_mainnet_end_to_end_and_historical_db(tmp_path):
+    """Verify VALUN_L402_ONLY=1 mainnet mode end-to-end, fail-closed testnet invoice check,
+    offline Python+Node receipt verification, Worker passthrough, and pre-existing SQLite DB compat."""
+    pw = "pw"
+    expected_basic = "Basic " + base64.b64encode((":" + pw).encode()).decode()
+    mode = {"network": "bc"}
+    preimages: dict[str, str] = {}
+
+    class FakePhoenixd(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, code, obj):
+            wire = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(wire)))
+            self.end_headers()
+            self.wfile.write(wire)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            assert self.headers.get("Authorization") == expected_basic
+            assert self.path == "/createinvoice"
+            form = urllib.parse.parse_qs(raw)
+            sats = int(form["amountSat"][0])
+            now = int(time.time())
+            pre = hashlib.sha256(f"mainnet-only:{len(preimages)}".encode()).digest()
+            ph = hashlib.sha256(pre).digest()
+            preimages[ph.hex()] = pre.hex()
+            bolt11 = encode_test_bolt11(
+                payment_hash=ph,
+                timestamp=now,
+                network=mode["network"],
+                amount_sats=sats,
+                expiry=600,
+                feature_bits=PHOENIXD_FEATURE_PROFILE,
+            )
+            self._send_json(200, {"serialized": bolt11, "paymentHash": ph.hex()})
+
+    db_path = tmp_path / "historical_subcent.db"
+
+    # Seed pre-existing SQLite DB with historical testnet voucher tabs (1 settled, 1 open).
+    open_client = TabClient(rail="x402")
+    settled_client = TabClient(rail="valun_tab")
+    with ClearingLedger(db_path) as legacy_ledger:
+        legacy_app = SubcentServerApp(legacy_ledger, **SMOKE_HOOKS)
+        with serving(create_http_server(legacy_app, port=0)) as legacy_srv:
+            v_open = open_client.sign_call(
+                endpoint=EXTRACT.path, tool_name=EXTRACT.name,
+                amount_micro=EXTRACT.price_micro_usd, schema_sha256=EXTRACT.schema_sha256, seq=1,
+            )
+            st_l1, _, _ = raw_request(
+                legacy_srv, EXTRACT.path, ARGS["extract"], open_client.build_x402_headers(v_open)
+            )
+            assert st_l1 == 200
+
+            v_closed = settled_client.sign_call(
+                endpoint=DOMAIN.path, tool_name=DOMAIN.name,
+                amount_micro=DOMAIN.price_micro_usd, schema_sha256=DOMAIN.schema_sha256, seq=1,
+            )
+            st_l2, _, _ = raw_request(
+                legacy_srv, DOMAIN.path, ARGS["verify_domain"], settled_client.build_tab_headers(v_closed)
+            )
+            assert st_l2 == 200
+            st_settle0, _, _ = raw_request(legacy_srv, "/v1/tabs/settle", settled_client.sign_settle())
+            assert st_settle0 == 200
+
+    # Re-open the exact same DB in VALUN_L402_ONLY=1 mainnet mode.
+    prov_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakePhoenixd)
+    with serving(prov_srv):
+        phoenix = PhoenixdLightningBackend(
+            base_url=f"http://127.0.0.1:{prov_srv.server_port}", auth_token=pw
+        )
+        with ClearingLedger(db_path) as ledger:
+            app = SubcentServerApp(
+                ledger,
+                network="valun:l402-mainnet",
+                ln_backend=phoenix,
+                l402_only=True,
+                **SMOKE_HOOKS,
+            )
+            with serving(create_http_server(app, port=0)) as server:
+                # 1. /healthz and /.well-known/mcp.json report truthful mainnet network; /.well-known/x402 is 404.
+                st_h, _, health = raw_request(server, "/healthz")
+                assert st_h == 200
+                assert health["network"] == "valun:l402-mainnet"
+                assert health["custody_held_micro"] == 0
+
+                st_mcp_wk, _, mcp_wk = raw_request(server, "/.well-known/mcp.json")
+                assert st_mcp_wk == 200 and mcp_wk["network"] == "valun:l402-mainnet"
+
+                st_x402_wk, _, x402_wk = raw_request(server, "/.well-known/x402")
+                assert st_x402_wk == 404 and x402_wk["error_code"] == "E_NOT_FOUND"
+
+                # 2. Clearing strip HTML shows MAINNET and zero testnet/no-funds-move copy.
+                for html_path in ("/", "/strip"):
+                    st_html, _, html = raw_request(server, html_path)
+                    assert st_html == 200
+                    assert "<b>VALUN</b> / MAINNET" in html
+                    assert "Lightning L402 · Mainnet" in html
+                    assert "testnet" not in html.lower()
+                    assert "no funds move" not in html.lower()
+
+                # 3. Fail closed if Lightning backend returns a testnet (tb) invoice under mainnet network.
+                mode["network"] = "tb"
+                st_tb, _, err_tb = raw_request(server, EXTRACT.path, ARGS["extract"])
+                assert st_tb == 500 and err_tb["error_code"] == "E_LN_CONFIG"
+                mode["network"] = "bc"
+
+                # 4. Reject /v1/x402/*, /v1/mpp/*, non-l402 rail headers, and voucher credentials.
+                dummy_v = open_client.sign_call(
+                    endpoint=EXTRACT.path, tool_name=EXTRACT.name,
+                    amount_micro=EXTRACT.price_micro_usd, schema_sha256=EXTRACT.schema_sha256, seq=2,
+                )
+                for bad_path, bad_headers in (
+                    ("/v1/x402/extract", {}),
+                    ("/v1/mpp/extract", {}),
+                    (EXTRACT.path, {"X-Valun-Rail": "x402"}),
+                    (EXTRACT.path, {"X-Valun-Rail": "mpp"}),
+                    (EXTRACT.path, {"X-Valun-Rail": "valun_tab"}),
+                    (EXTRACT.path, {"X-Payment-Protocol": "mpp"}),
+                    (EXTRACT.path, {"X-Payment-Protocol": "x402"}),
+                    (EXTRACT.path, open_client.build_x402_headers(dummy_v)),
+                    (EXTRACT.path, open_client.build_tab_headers(dummy_v)),
+                    (EXTRACT.path, open_client.build_mpp_headers(dummy_v)),
+                ):
+                    st_bad, _, err_bad = raw_request(server, bad_path, ARGS["extract"], bad_headers)
+                    assert st_bad == 400 and err_bad["error_code"] == "E_HTTP402_INVALID"
+
+                # 5. Default unpaid POST /v1/extract (no X-Valun-Rail header) -> 402 WWW-Authenticate: L402
+                st_402, h_402, body_402 = raw_request(server, EXTRACT.path, ARGS["extract"])
+                assert st_402 == 402
+                assert "PAYMENT-REQUIRED" not in h_402
+                assert h_402["X-Valun-Payment-Rail"] == "l402-mainnet"
+                assert body_402["details"]["payment_rail"] == "l402-mainnet"
+                mac1, inv1 = parse_l402_www_auth(h_402["WWW-Authenticate"])
+                assert inv1.startswith("lnbc")
+                ph1 = h_402["X-Valun-Payment-Hash"]
+
+                # Pay & verify offline in both Python and Node.
+                st_ok, h_ok, _ = raw_request(
+                    server, EXTRACT.path, ARGS["extract"], {"Authorization": f"L402 {mac1}:{preimages[ph1]}"}
+                )
+                assert st_ok == 200
+                assert h_ok["X-Valun-Payment-Rail"] == "l402-mainnet"
+                py_p1 = verify_receipt_offline(
+                    h_ok["X-Valun-Verify-Url"], expected_server_pubkey_hex=ledger.server_pubkey_hex
+                )
+                node_p1 = verify_in_node(h_ok["X-Valun-Verify-Url"], ledger.server_pubkey_hex)
+                assert py_p1["schema"] == L402_RECEIPT_SCHEMA
+                assert py_p1["payload"]["payment_rail"] == "l402-mainnet"
+                assert node_p1["payload"]["payment_rail"] == "l402-mainnet"
+
+                # 6. Default unpaid POST /mcp (no X-Valun-Rail header) -> 402 WWW-Authenticate: L402
+                mcp_req = {
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {"name": EXTRACT.name, "arguments": ARGS["extract"]},
+                }
+                st_m402, h_m402, body_m402 = raw_request(server, "/mcp", mcp_req)
+                assert st_m402 == 402
+                assert "PAYMENT-REQUIRED" not in h_m402
+                assert h_m402["X-Valun-Payment-Rail"] == "l402-mainnet"
+                assert h_m402["MCP-Protocol-Version"] == MCP_PROTOCOL_VERSION
+                assert body_m402["error"]["data"]["details"]["payment_rail"] == "l402-mainnet"
+                mac2, inv2 = parse_l402_www_auth(h_m402["WWW-Authenticate"])
+                assert inv2.startswith("lnbc")
+                ph2 = h_m402["X-Valun-Payment-Hash"]
+
+                st_mok, h_mok, body_mok = raw_request(
+                    server, "/mcp", mcp_req, {"Authorization": f"L402 {mac2}:{preimages[ph2]}"}
+                )
+                assert st_mok == 200
+                assert body_mok["result"]["_meta"]["payment_rail"] == "l402-mainnet"
+                py_p2 = verify_receipt_offline(
+                    body_mok["result"]["_meta"]["verify_url"],
+                    expected_server_pubkey_hex=ledger.server_pubkey_hex,
+                )
+                node_p2 = verify_in_node(
+                    body_mok["result"]["_meta"]["verify_url"], ledger.server_pubkey_hex
+                )
+                assert py_p2["payload"]["transport"] == "mcp"
+                assert node_p2["payload"]["payment_rail"] == "l402-mainnet"
+
+                # 7. Historical SQLite rows remain readable, /stats + telemetry verify, and open legacy tab settles.
+                st_stats, _, stats = raw_request(server, "/stats")
+                assert st_stats == 200
+                assert stats["calls_by_payment_rail"]["l402-mainnet"] == 2
+                assert stats["calls_by_payment_rail"]["x402-testnet"] == 2
+                assert stats["sats_settled_mainnet"] == 6
+                telem = build_telemetry_receipt(stats, ledger.server_kp)
+                assert verify_receipt_offline(
+                    telem["verify_url"], expected_server_pubkey_hex=ledger.server_pubkey_hex
+                )["ok"]
+                assert verify_in_node(telem["verify_url"], ledger.server_pubkey_hex)["ok"]
+
+                st_hist_settle, _, hist_settled = raw_request(
+                    server, "/v1/tabs/settle", open_client.sign_settle()
+                )
+                assert st_hist_settle == 200
+                assert verify_receipt_offline(
+                    hist_settled["verify_url"], expected_server_pubkey_hex=ledger.server_pubkey_hex
+                )["ok"]
+                assert verify_in_node(hist_settled["verify_url"], ledger.server_pubkey_hex)["ok"]
+
+                st_latest, _, latest = raw_request(server, "/receipt/latest")
+                assert st_latest == 200
+                assert verify_receipt_offline(
+                    latest["verify_url"], expected_server_pubkey_hex=ledger.server_pubkey_hex
+                )["ok"]
+
+                # 8. Cloudflare Worker with VALUN_L402_ONLY=1 proxies default unpaid requests to origin L402.
+                worker_script = r"""
+                import { createWorkerHandler } from './deploy/cloudflare/worker.mjs'
+                let raw = ''
+                for await (const c of process.stdin) raw += c
+                const { port } = JSON.parse(raw)
+                const worker = createWorkerHandler({
+                  fetch: async req => {
+                    const path = new URL(req.url).pathname
+                    return fetch('http://127.0.0.1:' + port + path, {
+                      method: req.method,
+                      headers: req.headers,
+                      body: req.body ? await req.arrayBuffer() : undefined,
+                    })
+                  }
+                })
+                const env = {
+                  ORIGIN_URL: 'https://origin.example',
+                  EDGE_FAST_402: '1',
+                  VALUN_NETWORK: 'valun:l402-mainnet',
+                  VALUN_L402_ONLY: '1',
+                }
+                const health = await worker(new Request('https://edge.example/healthz'), env)
+                const x402Wk = await worker(new Request('https://edge.example/.well-known/x402'), env)
+                const badRoute = await worker(new Request('https://edge.example/v1/x402/extract', {
+                  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+                }), env)
+                const unpaid = await worker(new Request('https://edge.example/v1/extract', {
+                  method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ url: 'https://example.org/' })
+                }), env)
+                console.log(JSON.stringify({
+                  healthStatus: health.status,
+                  healthBody: await health.json(),
+                  x402WkStatus: x402Wk.status,
+                  badRouteStatus: badRoute.status,
+                  badRouteBody: await badRoute.json(),
+                  unpaidStatus: unpaid.status,
+                  wwwAuth: unpaid.headers.get('www-authenticate'),
+                  paymentRail: unpaid.headers.get('x-valun-payment-rail'),
+                  hasPaymentRequired: unpaid.headers.has('payment-required'),
+                }))
+                """
+                proc = subprocess.run(
+                    ["node", "--input-type=module", "-e", worker_script],
+                    cwd=ROOT,
+                    input=json.dumps({"port": server.server_port}),
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    check=True,
+                    timeout=30,
+                )
+                wout = json.loads(proc.stdout)
+                assert wout["healthStatus"] == 200 and wout["healthBody"]["network"] == "valun:l402-mainnet"
+                assert wout["x402WkStatus"] == 404
+                assert wout["badRouteStatus"] == 400 and wout["badRouteBody"]["error_code"] == "E_HTTP402_INVALID"
+                assert wout["unpaidStatus"] == 402
+                assert wout["hasPaymentRequired"] is False
+                assert wout["paymentRail"] == "l402-mainnet"
+                _, winv = parse_l402_www_auth(wout["wwwAuth"])
+                assert winv.startswith("lnbc")

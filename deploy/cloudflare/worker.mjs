@@ -12,6 +12,7 @@ const version = '2026-07-28'
 const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 const zero = {custody_held_micro:0,leaked_micro:0}
 const blocked = v => typeof v === 'string' && /mainnet|^eip155:0*1$|^bip122:000000000019d6689c085ae165831e93$/i.test(v)
+const blockedEvm = v => typeof v === 'string' && /^eip155:0*1$/i.test(v)
 const json = (body,status=200,headers={}) => Response.json(body,{status,headers})
 const error = (error_code,status) => json({ok:false,error_code,...zero},status)
 const forwarded = ['accept','content-type','mcp-protocol-version','idempotency-key','payment-signature',
@@ -105,13 +106,15 @@ function mainnetHeader(token) {
 
 async function route(req,env,send) {
   const url = new URL(req.url), path = url.pathname, h = req.headers
+  const l402Only = env.VALUN_L402_ONLY === '1'
   const network = env.VALUN_NETWORK ?? 'valun:subcent-testnet'
   if (url.search && !(path === '/stats' && url.search === '?format=html' && req.method === 'GET')) {
     if ([...url.searchParams].some(([k,v])=>k === 'network' && blocked(v)) && !url.searchParams.has('proof'))
       return error('E_MAINNET_BLOCKED',403)
     return error('E_QUERY_LEAK_FORBIDDEN',400)
   }
-  if ([network,h.get('x-valun-network'),h.get('x-payment-network'),h.get('x-402-network'),h.get('x-network')].some(blocked))
+  if ((l402Only ? blockedEvm(network) : blocked(network)) ||
+      [h.get('x-valun-network'),h.get('x-payment-network'),h.get('x-402-network'),h.get('x-network')].some(blocked))
     return error('E_MAINNET_BLOCKED',403)
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(network)) return error('E_INVALID_INPUT',400)
   if (Number(h.get('content-length')) > limit) return error('E_PAYLOAD_TOO_LARGE',413)
@@ -120,8 +123,11 @@ async function route(req,env,send) {
   let body
   if (get) {
     if (path === '/healthz') return json(common)
-    if (path === '/.well-known/x402') return json({...common,x402Version:2,schemes:['valun-netted','exact'],
-      maxBatchMicro:500000,resources:tools.map(t=>({url:url.origin+t.path,method:'POST',name:t.name,...t.annotations}))})
+    if (path === '/.well-known/x402') {
+      if (l402Only) return error('E_NOT_FOUND',404)
+      return json({...common,x402Version:2,schemes:['valun-netted','exact'],
+        maxBatchMicro:500000,resources:tools.map(t=>({url:url.origin+t.path,method:'POST',name:t.name,...t.annotations}))})
+    }
     if (!['/','/strip','/stats','/receipt/latest','/skill.md'].includes(path) && !path.startsWith('/.well-known/'))
       return error('E_NOT_FOUND',404)
   } else {
@@ -151,11 +157,20 @@ async function route(req,env,send) {
       return error('E_HTTP402_INVALID',400)
     const requestedProtocol = h.get('x-payment-protocol')?.trim().toLowerCase() ?? ''
     const routeRail = path.startsWith('/v1/l402/') ? 'l402' : path.startsWith('/v1/mpp/') ? 'mpp' : path.startsWith('/v1/x402/') ? 'x402' : ''
+    if (l402Only && !settle) {
+      if (routeRail === 'x402' || routeRail === 'mpp' ||
+          (requestedRail && requestedRail !== 'l402') ||
+          (requestedProtocol && requestedProtocol !== 'l402'))
+        return error('E_HTTP402_INVALID',400)
+      if (['payment-signature','x-valun-voucher','x-mpp-session-id','x-valun-tab-id','x-valun-seq'].some(name=>h.has(name)) ||
+          (auth && !/^L402 /i.test(auth)))
+        return error('E_HTTP402_INVALID',400)
+    }
     if (!settle && routeRail && (
       ((requestedRail === 'l402' || requestedProtocol === 'l402') && routeRail !== 'l402') ||
       ((requestedRail === 'mpp' || requestedProtocol === 'mpp') && routeRail !== 'mpp')
     )) return error('E_HTTP402_INVALID',400)
-    const wantsL402 = routeRail === 'l402' || requestedRail === 'l402' || requestedProtocol === 'l402'
+    const wantsL402 = l402Only || routeRail === 'l402' || requestedRail === 'l402' || requestedProtocol === 'l402'
     if (tool && !hasPayment && !wantsL402 && env.EDGE_FAST_402 !== '0') {
       const pin = h.get('x-valun-schema-sha256')
       if (pin !== null && pin !== tool.annotations.schema_sha256 && !(mcp && pin === tool.descriptor_sha256))

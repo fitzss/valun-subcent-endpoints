@@ -26,18 +26,19 @@ Wrap outbound tool calls with `valun-meta` and a local spend cap (default tab ca
 - **Retry-loop kill (`409` at `$0.00`):** Duplicate actions within the same 60s window (or same `Idempotency-Key`) return `409 E_RETRY_LOOP_DETECTED` with `incremental_spend_micro: 0` and the prior receipt.
 - **Schema rug-pull latch (`422`):** Malformed or non-canonical tool output fails closed with `422 E_DELIVERY_SCHEMA_MISMATCH` (`leaked_micro: 0`) so `valun-meta` can emit a signed `valun-delivery-dispute/1` receipt. When LND Hold-Invoice mode is active, the HTLC cancels immediately for **0 sats charged**.
 
-## 3. Pay Over Lightning L402 (Sats) or x402
+## 3. Pay Over Lightning L402 (Mainnet Default)
 
 ### Lightning L402 (Bitcoin sats, zero Ergo wallet)
-1. Send your `POST /mcp` (`tools/call`) or `POST /v1/<tool>` request with header `X-Valun-Rail: l402`.
+`https://valun-subcent-endpoints.fly.dev` runs in Lightning L402 mainnet-only mode (`l402-mainnet`): unpaid `POST /mcp` (`tools/call`) and `POST /v1/<tool>` calls default directly to L402 (`X-Valun-Rail: l402` optional).
+1. Send your `POST /mcp` (`tools/call`) or `POST /v1/<tool>` request (optionally with `X-Valun-Rail: l402`).
 2. Receive `402 Payment Required` with:
    `WWW-Authenticate: L402 macaroon="<macaroon>", invoice="lnbc..."`
-   plus `X-Valun-Payment-Rail` (`l402-mainnet`, `l402-testnet`, or `l402-mock`), `X-Valun-Amount-Sats`, and `X-Valun-Schema-Sha256`.
+   plus `X-Valun-Payment-Rail` (`l402-mainnet`, or `l402-testnet` / `l402-mock` on non-mainnet dev hosts), `X-Valun-Amount-Sats`, and `X-Valun-Schema-Sha256`.
 3. Pay the BOLT11 invoice from any Lightning wallet to obtain the 32-byte hex `preimage`.
 4. Retry the exact request with `Authorization: L402 <macaroon>:<preimage>`. Each `payment_hash` is single-use (`O(1)` replay protection returns `409 E_L402_REPLAY`).
 
-### x402 V2 / MPP / Valun Tab (Testnet)
-Omit `X-Valun-Rail: l402` to receive an x402 V2 `PAYMENT-REQUIRED` challenge (or pass `X-Payment-Protocol: mpp`). Submit signed vouchers via `PAYMENT-SIGNATURE`, `Authorization: Payment <token>`, or `X-Valun-Voucher`, and batch-settle via `POST /v1/tabs/settle`.
+### Local / Testnet Voucher Rails (x402 V2 / MPP / Valun Tab)
+Disabled on mainnet (`VALUN_L402_ONLY=1`). Local or testnet deployments accept signed vouchers (`x402-testnet`) via `PAYMENT-SIGNATURE`, `Authorization: Payment <token>`, or `X-Valun-Voucher`, with batch settlement at `POST /v1/tabs/settle`.
 
 ## 4. Verify `#proof=v1z.` Receipts Offline (Zero RPC)
 
